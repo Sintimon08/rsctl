@@ -58,13 +58,25 @@ func newHTTPRunner(l *model.Listener, deps Deps) (*httpRunner, error) {
 		stats:    deps.Metrics.Listener(l.ID),
 		global:   &deps.Metrics.Global,
 	}
-	if l.Proto == model.ProtoHTTPS {
+	if r.useTLS() {
 		r.holder = ensureCerts(deps.Certs, l.TLSRef)
 		if r.holder == nil {
 			return nil, fmt.Errorf("слушатель %s: не удалось получить держатель сертификата %q", l.ID, l.TLSRef)
 		}
 	}
 	return r, nil
+}
+
+// useTLS сообщает, обслуживается ли слушатель поверх TLS.
+//
+// Для https это безусловно, для grpc — по наличию ссылки на сертификат:
+// балансировщики проверяют бэкенды и открытым gRPC, и защищённым, и стенд
+// обязан уметь и то, и другое.
+func (h *httpRunner) useTLS() bool {
+	if h.proto == model.ProtoHTTPS {
+		return true
+	}
+	return h.proto == model.ProtoGRPC && h.listener.TLSRef != ""
 }
 
 func (h *httpRunner) ID() string         { return h.listener.ID }
@@ -100,7 +112,7 @@ func (h *httpRunner) Start(ctx context.Context) error {
 			cleanup()
 			return fmt.Errorf("слушатель %s: не удалось открыть %s: %w", h.listener.ID, h.addr, err)
 		}
-		opened = append(opened, ln)
+		opened = append(opened, proxyWrap(ln, h.listener, h.deps))
 	}
 
 	for _, ln := range opened {
@@ -112,7 +124,7 @@ func (h *httpRunner) Start(ctx context.Context) error {
 		go func(s *http.Server, l net.Listener) {
 			defer h.wg.Done()
 			var err error
-			if h.proto == model.ProtoHTTPS {
+			if h.useTLS() {
 				// Сертификат и ключ берутся из держателя через GetCertificate,
 				// поэтому файлы здесь не указываются.
 				err = s.ServeTLS(l, "", "")
@@ -129,7 +141,8 @@ func (h *httpRunner) Start(ctx context.Context) error {
 	h.started = true
 	h.deps.Log.Info("слушатель запущен",
 		"слушатель", h.listener.ID, "протокол", string(h.proto),
-		"адрес", h.addr, "сокетов", n)
+		"адрес", h.addr, "сокетов", n,
+		"proxy_protocol", string(h.listener.ProxyProtocol))
 	return nil
 }
 
@@ -164,7 +177,7 @@ func (h *httpRunner) buildServer(handler http.Handler) *http.Server {
 		}
 	}
 
-	if h.proto == model.ProtoHTTPS {
+	if h.useTLS() {
 		srv.TLSConfig = certstore.TLSConfig(h.holder, "", nil)
 		// Явно включаем поддержку HTTP/2 поверх TLS.
 		if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
@@ -177,8 +190,9 @@ func (h *httpRunner) buildServer(handler http.Handler) *http.Server {
 // buildHandler возвращает обработчик, при необходимости обёрнутый в h2c.
 func (h *httpRunner) buildHandler() http.Handler {
 	var handler http.Handler = http.HandlerFunc(h.serve)
-	if h.proto == model.ProtoH2C {
-		// h2c — HTTP/2 без TLS: поддерживает и prior knowledge, и Upgrade.
+	// h2c — HTTP/2 без TLS: поддерживает и prior knowledge, и Upgrade.
+	// gRPC требует HTTP/2 всегда, поэтому без TLS он обслуживается так же.
+	if h.proto == model.ProtoH2C || (h.proto == model.ProtoGRPC && !h.useTLS()) {
 		handler = h2c.NewHandler(handler, &http2.Server{})
 	}
 	return handler
@@ -261,12 +275,30 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 	rw := &respWriter{ResponseWriter: w}
 	path := r.URL.Path
 
+	// Идентификатор бэкенда проставляется до любой ветки обработки, включая
+	// встроенные проверки здоровья и вызовы gRPC. Это единственный способ для
+	// клиента узнать, какая именно мишень его обслужила, и он должен работать
+	// одинаково на всех ответах, иначе распределение считалось бы по части
+	// трафика.
+	if h.deps.BackendHeader != "" && h.deps.ServerID != "" {
+		rw.Header().Set(h.deps.BackendHeader, h.deps.ServerID)
+	}
+
 	var (
 		routeID  string
 		rtStats  *metrics.Stats
 		resp     *router.CompiledResponse
 		isHealth bool
 	)
+
+	// 0. Вызовы gRPC обслуживаются отдельным путём: у них своя кадрировка,
+	// свои коды завершения и потоковый метод, к обычным маршрутам сводимые
+	// только ценой потери смысла.
+	if h.proto == model.ProtoGRPC && isGRPCRequest(r) {
+		h.serveGRPC(rw, r, snap)
+		h.finishGRPC(rw, r, start)
+		return
+	}
 
 	// 1. Пользовательские маршруты имеют наивысший приоритет.
 	if rt := snap.LookupRoute(h.listener.ID, r.Method, path); rt != nil {
@@ -330,6 +362,60 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 			Path:       path,
 			Status:     status,
 			RouteID:    routeID,
+			BytesIn:    bytesIn,
+			BytesOut:   rw.written,
+			DurationMS: float64(dur.Microseconds()) / 1000,
+		})
+	}
+}
+
+// finishGRPC учитывает результат вызова gRPC в статистике.
+//
+// Отдельный учёт нужен потому, что транспортный код HTTP у gRPC всегда 200:
+// по обычной разбивке классов ответов неработающий сервис выглядел бы
+// сплошным успехом. Здесь в статистику попадает код завершения самого gRPC.
+func (h *httpRunner) finishGRPC(rw *respWriter, r *http.Request, start time.Time) {
+	dur := time.Since(start)
+
+	bytesIn := r.ContentLength
+	if bytesIn < 0 {
+		bytesIn = 0
+	}
+
+	// Отображение кода gRPC на класс HTTP: ноль — успех, всё остальное —
+	// отказ на стороне сервера. Так счётчик ошибок и метрики Prometheus
+	// продолжают означать ровно то же, что и для прочих протоколов.
+	status := http.StatusOK
+	if v := rw.Header().Get("Grpc-Status"); v != "" && v != "0" {
+		status = http.StatusServiceUnavailable
+	}
+
+	h.stats.Requests.Inc()
+	h.stats.BytesIn.Add(bytesIn)
+	h.stats.BytesOut.Add(rw.written)
+	h.stats.ObserveStatus(status)
+	h.stats.Latency.Observe(dur)
+
+	h.global.Requests.Inc()
+	h.global.BytesIn.Add(bytesIn)
+	h.global.BytesOut.Add(rw.written)
+	h.global.ObserveStatus(status)
+	h.global.Latency.Observe(dur)
+
+	if status >= 500 {
+		h.stats.Errors.Inc()
+		h.global.Errors.Inc()
+	}
+
+	if obs := h.deps.Observer; obs != nil {
+		obs.ObserveRequest(RequestRecord{
+			Time:       start,
+			ListenerID: h.listener.ID,
+			Proto:      "grpc",
+			Remote:     r.RemoteAddr,
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			Status:     status,
 			BytesIn:    bytesIn,
 			BytesOut:   rw.written,
 			DurationMS: float64(dur.Microseconds()) / 1000,

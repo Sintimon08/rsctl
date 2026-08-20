@@ -16,6 +16,7 @@ CTRL_PORT=${CTRL_PORT:-18443}
 HTTP_PORT=${HTTP_PORT:-18080}
 TCP_PORT=${TCP_PORT:-18090}
 UDP_PORT=${UDP_PORT:-18091}
+GRPC_PORT=${GRPC_PORT:-18095}
 API="https://127.0.0.1:$CTRL_PORT/api/v1"
 
 PASS=0; FAIL=0
@@ -33,7 +34,7 @@ trap cleanup EXIT
 [[ -x "$BIN" ]] || { echo "не найден $BIN — соберите: make build"; exit 1; }
 
 # Проверяем, что нужные порты свободны.
-for p in $CTRL_PORT $HTTP_PORT $TCP_PORT $UDP_PORT; do
+for p in $CTRL_PORT $HTTP_PORT $TCP_PORT $UDP_PORT $GRPC_PORT; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
     exec 3<&-; echo "порт $p занят — задайте другой через переменные окружения"; exit 1
   fi
@@ -44,6 +45,8 @@ HASH="$("$BIN" --hash-password 'smoke-pass')"
 
 cat > "$WORK/config.yaml" <<EOF
 data_dir: $WORK
+server_id: smoke-rs1
+backend_header: X-Backend
 control: {bind_addr: 127.0.0.1, port: $CTRL_PORT, tls_enabled: true}
 admin:
   username: admin
@@ -59,6 +62,7 @@ state:
     - {id: web,  proto: http, bind_addr: 127.0.0.1, port: $HTTP_PORT, enabled: true, default_response_ref: home}
     - {id: tcp1, proto: tcp,  bind_addr: 127.0.0.1, port: $TCP_PORT,  enabled: true, tcp_mode: echo}
     - {id: udp1, proto: udp,  bind_addr: 127.0.0.1, port: $UDP_PORT,  enabled: true, udp_mode: echo}
+    - {id: grpc1, proto: grpc, bind_addr: 127.0.0.1, port: $GRPC_PORT, enabled: true}
   routes:
     - {id: tea, path: /tea, match_type: exact, response_ref: teapot, enabled: true}
   health: {ready: true}
@@ -183,6 +187,154 @@ curl -sk -o /dev/null -w '' --max-time 5 -H "Authorization: Bearer $TOKEN" "http
   && ok "метрики Prometheus отдаются" || bad "метрики недоступны"
 "${CURL[@]}" "$API/audit?limit=5" | grep -q "listener.create" \
   && ok "аудит фиксирует действия" || bad "аудит пуст"
+
+step "Идентификация мишени"
+# Заголовок X-Backend — единственный способ для клиента узнать, какая мишень
+# его обслужила. На нём держится вся проверка распределения в RSgen.
+[[ "$(curl -s -o /dev/null -w '%header{x-backend}' "http://127.0.0.1:$HTTP_PORT/")" == "smoke-rs1" ]] \
+  && ok "X-Backend на ответе по умолчанию" || bad "X-Backend на ответе по умолчанию"
+[[ "$(curl -s -o /dev/null -w '%header{x-backend}' "http://127.0.0.1:$HTTP_PORT/tea")" == "smoke-rs1" ]] \
+  && ok "X-Backend на пользовательском маршруте" || bad "X-Backend на маршруте"
+[[ "$(curl -s -o /dev/null -w '%header{x-backend}' "http://127.0.0.1:$HTTP_PORT/readyz")" == "smoke-rs1" ]] \
+  && ok "X-Backend на встроенном health" || bad "X-Backend на health"
+
+step "gRPC health"
+# Проверяем сервис grpc.health.v1.Health минимальным клиентом: кадр gRPC
+# поверх h2c, тело — пустое сообщение (состояние сервера целиком).
+grpc_check() {
+  python3 - "$GRPC_PORT" <<'PYEOF'
+import socket, struct, sys
+
+port = int(sys.argv[1])
+
+def hpack(name, value):
+    # Литеральное поле без индексации: имена и значения без Хаффмана.
+    out = bytearray(b"\x00")
+    out.append(len(name)); out += name.encode()
+    out.append(len(value)); out += value.encode()
+    return bytes(out)
+
+def frame(typ, flags, sid, payload):
+    return struct.pack(">I", len(payload))[1:] + bytes([typ, flags]) + struct.pack(">I", sid) + payload
+
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+s.sendall(frame(0x4, 0, 0, b""))
+
+hdrs = (hpack(":method", "POST") + hpack(":scheme", "http")
+        + hpack(":path", "/grpc.health.v1.Health/Check") + hpack(":authority", "127.0.0.1")
+        + hpack("content-type", "application/grpc") + hpack("te", "trailers"))
+s.sendall(frame(0x1, 0x4, 1, hdrs))
+s.sendall(frame(0x0, 0x1, 1, b"\x00\x00\x00\x00\x00"))
+
+# Кадры разбираются по-настоящему: искать байты ответа в общем потоке нельзя,
+# те же значения встречаются в заголовках HPACK, и проверка была бы шаткой.
+buf = b""
+body = b""
+s.settimeout(5)
+try:
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 9:
+            ln = int.from_bytes(buf[0:3], "big")
+            typ = buf[3]
+            sid = int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+            if len(buf) < 9 + ln:
+                break
+            payload = buf[9:9 + ln]
+            buf = buf[9 + ln:]
+            if typ == 0x0 and sid == 1:      # DATA
+                body += payload
+        if body:
+            break
+except socket.timeout:
+    pass
+
+status = None
+if len(body) >= 5:
+    n = int.from_bytes(body[1:5], "big")
+    msg = body[5:5 + n]
+    status = 0                                # proto3: пустое поле = UNKNOWN
+    if len(msg) >= 2 and msg[0] == 0x08:
+        status = msg[1]
+
+print({0: "UNKNOWN", 1: "SERVING", 2: "NOT_SERVING"}.get(status, "NONE"))
+PYEOF
+}
+[[ "$(grpc_check)" == "SERVING" ]] \
+  && ok "gRPC Check отвечает SERVING" || bad "gRPC Check не ответил SERVING"
+
+"${CURL[@]}" -X POST "$API/health/ready" -d '{"ready":false}' >/dev/null
+sleep 0.3
+[[ "$(grpc_check)" == "NOT_SERVING" ]] \
+  && ok "снятие готовности переводит gRPC в NOT_SERVING" || bad "gRPC не заметил снятия готовности"
+"${CURL[@]}" -X POST "$API/health/ready" -d '{"ready":true}' >/dev/null
+sleep 0.3
+[[ "$(grpc_check)" == "SERVING" ]] \
+  && ok "возврат готовности виден в gRPC" || bad "gRPC не заметил возврата готовности"
+
+"${CURL[@]}" "$API/stats" | grep -q '"requests"' \
+  && ok "вызовы gRPC учтены в статистике" || bad "статистика gRPC недоступна"
+
+step "PROXY protocol"
+
+# Балансировщик четвёртого уровня подменяет адрес источника своим. Проверяем,
+# что заголовок разбирается и настоящий адрес клиента доходит до журнала
+# запросов: без этого сотня клиентов за балансировщиком выглядит как один.
+PP_PORT=$((HTTP_PORT+7))
+CODE=$("${CURL[@]}" -o /dev/null -w '%{http_code}' -X POST "$API/listeners" \
+  -d "{\"id\":\"pp\",\"proto\":\"http\",\"bind_addr\":\"127.0.0.1\",\"port\":$PP_PORT,\"enabled\":true,\"default_response_ref\":\"home\",\"proxy_protocol\":\"required\"}")
+[[ "$CODE" == "201" || "$CODE" == "200" ]] \
+  && ok "слушатель с proxy_protocol=required создан" || bad "слушатель с proxy_protocol не создан (код $CODE)"
+
+# Клиент пишет заголовок v2 вручную: отдельного инструмента для этого нет,
+# а формат достаточно прост, чтобы собрать его в четыре строки.
+pp_request() {
+  python3 - "$1" <<PYEOF 2>/dev/null
+import socket, struct, sys
+version = sys.argv[1]
+if version == "v2":
+    body = socket.inet_aton("203.0.113.77") + socket.inet_aton("198.51.100.2") + struct.pack("!HH", 51234, 80)
+    head = b"\x0d\x0a\x0d\x0a\x00\x0d\x0aQUIT\x0a" + bytes([0x21, 0x11]) + struct.pack("!H", len(body)) + body
+elif version == "v1":
+    head = b"PROXY TCP4 203.0.113.78 198.51.100.2 51235 80\r\n"
+else:
+    head = b""
+s = socket.create_connection(("127.0.0.1", $PP_PORT), timeout=3)
+s.sendall(head + b"GET / HTTP/1.1\r\nHost: rsctl\r\nConnection: close\r\n\r\n")
+data = b""
+try:
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    pass
+s.close()
+print(data.split(b"\r\n")[0].decode() if data else "ЗАКРЫТО")
+PYEOF
+}
+
+[[ "$(pp_request v2)" == "HTTP/1.1 200 OK" ]] \
+  && ok "запрос с заголовком v2 обслужен" || bad "запрос с заголовком v2 не обслужен"
+[[ "$(pp_request v1)" == "HTTP/1.1 200 OK" ]] \
+  && ok "запрос с заголовком v1 обслужен" || bad "запрос с заголовком v1 не обслужен"
+# Без заголовка на порту required соединение обязано закрыться, а не получить
+# ответ: иначе неверно настроенный send-proxy остался бы незамеченным.
+[[ "$(pp_request none)" == "ЗАКРЫТО" ]] \
+  && ok "запрос без заголовка отвергнут" || bad "запрос без заголовка обслужен"
+
+REQS=$("${CURL[@]}" "$API/stats/requests")
+echo "$REQS" | grep -q '203.0.113.77:51234' \
+  && ok "адрес из заголовка v2 виден в журнале запросов" || bad "в журнале запросов нет адреса из заголовка v2"
+echo "$REQS" | grep -q '203.0.113.78:51235' \
+  && ok "адрес из заголовка v1 виден в журнале запросов" || bad "в журнале запросов нет адреса из заголовка v1"
+
+"${CURL[@]}" -o /dev/null -X DELETE "$API/listeners/pp"
 
 step "Секреты не утекают наружу"
 EXPORT=$("${CURL[@]}" "$API/config")

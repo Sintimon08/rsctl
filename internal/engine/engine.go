@@ -499,12 +499,14 @@ func (e *Engine) reconcileListeners(ctx context.Context) error {
 // startListener создаёт и запускает один слушатель.
 func (e *Engine) startListener(ctx context.Context, l *model.Listener) error {
 	deps := dataplane.Deps{
-		Router:   e.router,
-		Metrics:  e.metrics,
-		Certs:    e.certs,
-		Log:      e.log,
-		Perf:     e.cfg.Performance,
-		Observer: e.reqLog,
+		Router:        e.router,
+		Metrics:       e.metrics,
+		Certs:         e.certs,
+		Log:           e.log,
+		Perf:          e.cfg.Performance,
+		Observer:      e.reqLog,
+		ServerID:      e.cfg.ServerID,
+		BackendHeader: e.cfg.BackendHeader,
 	}
 	runner, err := dataplane.New(l, deps)
 	if err != nil {

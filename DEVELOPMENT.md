@@ -117,6 +117,8 @@ internal/
 
   dataplane/               dataplane.go  интерфейс Runner, общие зависимости
                            http.go       HTTP/HTTPS/h2c — горячий путь
+                           grpc.go       grpc.health.v1 поверх того же стека
+                           proxyproto.go приём PROXY protocol v1/v2 на уровне сокета
                            tcp.go udp.go icmp.go
                            netutil_*.go  SO_REUSEPORT (раздельно для Linux и прочих)
 

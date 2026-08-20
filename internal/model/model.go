@@ -28,14 +28,15 @@ const (
 	ProtoUDP Proto = "udp"
 	// ProtoICMP — ответчик на ICMP echo (портов не имеет).
 	ProtoICMP Proto = "icmp"
-	// ProtoGRPC зарезервирован под grpc.health.v1 (v2, пока не реализован).
+	// ProtoGRPC — gRPC поверх HTTP/2 с сервисом grpc.health.v1.Health.
+	// Без TLS работает как h2c, с tls_ref — поверх TLS с ALPN h2.
 	ProtoGRPC Proto = "grpc"
 )
 
 // IsHTTPFamily сообщает, обслуживается ли протокол HTTP-стеком.
 func (p Proto) IsHTTPFamily() bool {
 	switch p {
-	case ProtoHTTP, ProtoHTTPS, ProtoH2C:
+	case ProtoHTTP, ProtoHTTPS, ProtoH2C, ProtoGRPC:
 		return true
 	}
 	return false
@@ -50,10 +51,8 @@ func (p Proto) UsesPort() bool { return p != ProtoICMP }
 // Valid проверяет, что протокол известен и поддержан в текущей версии.
 func (p Proto) Valid() error {
 	switch p {
-	case ProtoHTTP, ProtoHTTPS, ProtoH2C, ProtoTCP, ProtoUDP, ProtoICMP:
+	case ProtoHTTP, ProtoHTTPS, ProtoH2C, ProtoTCP, ProtoUDP, ProtoICMP, ProtoGRPC:
 		return nil
-	case ProtoGRPC:
-		return fmt.Errorf("протокол %q зарезервирован под будущую версию и пока не поддержан", p)
 	default:
 		return fmt.Errorf("неизвестный протокол %q", p)
 	}
@@ -115,6 +114,41 @@ const (
 	UDPBlackhole UDPMode = "blackhole"
 )
 
+// ProxyMode — режим приёма PROXY protocol на слушателе.
+//
+// Балансировщик, работающий на четвёртом уровне, подменяет адрес источника
+// своим. Без PROXY protocol мишень видит адрес балансировщика вместо адреса
+// клиента, и любая проверка, опирающаяся на источник (алгоритмы `source`,
+// `stick on src`, разбор распределения по клиентам), считается по одному
+// адресу вместо сотни — то есть врёт.
+type ProxyMode string
+
+const (
+	// ProxyOff — заголовок не ожидается и не разбирается. Значение по умолчанию:
+	// включённый приём на порту, куда пришёл обычный клиент, разорвал бы связь.
+	ProxyOff ProxyMode = "off"
+	// ProxyOptional — заголовок разбирается, если он есть. Соединение без
+	// заголовка обслуживается как обычное. Соответствует `accept-proxy` на
+	// порту, куда ходят и балансировщик, и проверки здоровья напрямую.
+	ProxyOptional ProxyMode = "optional"
+	// ProxyRequired — соединение без корректного заголовка закрывается.
+	// Так проверяется, что балансировщик действительно настроен на send-proxy.
+	ProxyRequired ProxyMode = "required"
+)
+
+// Valid проверяет, что режим известен.
+func (m ProxyMode) Valid() error {
+	switch m {
+	case "", ProxyOff, ProxyOptional, ProxyRequired:
+		return nil
+	default:
+		return fmt.Errorf("неизвестный режим proxy_protocol %q (ожидается off, optional или required)", m)
+	}
+}
+
+// Enabled сообщает, нужно ли разбирать заголовок.
+func (m ProxyMode) Enabled() bool { return m == ProxyOptional || m == ProxyRequired }
+
 // Listener описывает один слушатель (открытый порт).
 type Listener struct {
 	ID       string `json:"id" yaml:"id"`
@@ -136,6 +170,10 @@ type Listener struct {
 	FixedReply  string  `json:"fixed_reply,omitempty" yaml:"fixed_reply,omitempty"`
 	DropPercent int     `json:"drop_percent,omitempty" yaml:"drop_percent,omitempty"`
 	DelayMS     int     `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
+
+	// ProxyProtocol — приём PROXY protocol v1/v2 перед полезной нагрузкой.
+	// Пусто равнозначно off. Применим только к протоколам поверх TCP.
+	ProxyProtocol ProxyMode `json:"proxy_protocol,omitempty" yaml:"proxy_protocol,omitempty"`
 
 	// Таймауты HTTP-сервера; 0 — взять значение из глобальной конфигурации.
 	ReadTimeoutMS  int `json:"read_timeout_ms,omitempty" yaml:"read_timeout_ms,omitempty"`
@@ -177,6 +215,15 @@ func (l *Listener) Validate() error {
 	}
 	if l.DropPercent < 0 || l.DropPercent > 100 {
 		return fmt.Errorf("listener %s: drop_percent должен быть в диапазоне 0..100", l.ID)
+	}
+	if err := l.ProxyProtocol.Valid(); err != nil {
+		return fmt.Errorf("listener %s: %w", l.ID, err)
+	}
+	// PROXY protocol описан поверх потока, а не датаграмм: для UDP и ICMP
+	// заголовок разбирать негде, и молчаливое игнорирование настройки скрыло бы
+	// ошибку конфигурации до самого прогона.
+	if l.ProxyProtocol.Enabled() && !l.Proto.IsHTTPFamily() && l.Proto != ProtoTCP {
+		return fmt.Errorf("listener %s: proxy_protocol поддержан только для протоколов поверх TCP, а не для %q", l.ID, l.Proto)
 	}
 	switch l.Proto {
 	case ProtoTCP:

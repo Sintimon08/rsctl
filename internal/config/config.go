@@ -23,6 +23,19 @@ import (
 
 // Config — корневая конфигурация сервиса.
 type Config struct {
+	// ServerID — как этот экземпляр называет себя в ответах.
+	//
+	// Значение уходит клиенту заголовком BackendHeader и служит единственным
+	// способом узнать, какой именно бэкенд обслужил запрос. Без него
+	// генератор нагрузки не может посчитать распределение, а значит и
+	// проверить работу балансировщика — то есть теряется смысл стенда.
+	ServerID string `json:"server_id" yaml:"server_id"`
+
+	// BackendHeader — имя заголовка с ServerID. Пустое значение выключает
+	// его добавление; по умолчанию X-Backend — то же соглашение, что
+	// используется в RSgen по умолчанию.
+	BackendHeader string `json:"backend_header" yaml:"backend_header"`
+
 	// DataDir — каталог для персистентного состояния и журналов.
 	DataDir string `json:"data_dir" yaml:"data_dir"`
 
@@ -217,6 +230,13 @@ type PerfConfig struct {
 	DisableKeepAlive bool `json:"disable_keep_alive" yaml:"disable_keep_alive"`
 	// ShutdownGraceMS — сколько ждать дренажа соединений при остановке слушателя.
 	ShutdownGraceMS int `json:"shutdown_grace_ms" yaml:"shutdown_grace_ms"`
+	// ProxyHeaderTimeoutMS — предел на чтение заголовка PROXY protocol.
+	//
+	// Отсчитывается от приёма соединения. Без него клиент, открывший
+	// соединение и замолчавший, держал бы горутину и дескриптор до общего
+	// таймаута чтения, который на порту с длинными запросами измеряется
+	// минутами.
+	ProxyHeaderTimeoutMS int `json:"proxy_header_timeout_ms" yaml:"proxy_header_timeout_ms"`
 }
 
 // LoggingConfig — параметры журналирования.
@@ -246,8 +266,17 @@ type StateConfig struct {
 
 // Default возвращает конфигурацию со всеми значениями по умолчанию.
 func Default() *Config {
+	// Имя узла как значение по умолчанию: на стенде из нескольких мишеней
+	// они и различаются именами машин, а безымянный бэкенд сделал бы
+	// распределение неразличимым.
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "rsctl"
+	}
 	return &Config{
-		DataDir: "/var/lib/rsctl",
+		ServerID:      host,
+		BackendHeader: "X-Backend",
+		DataDir:       "/var/lib/rsctl",
 		Control: ControlConfig{
 			BindAddr:   "127.0.0.1",
 			Port:       8443,
@@ -294,6 +323,7 @@ func Default() *Config {
 			ReadHeaderTimeoutMS:  5000,
 			MaxHeaderBytes:       1 << 20,
 			ShutdownGraceMS:      5000,
+			ProxyHeaderTimeoutMS: 3000,
 		},
 		Logging: LoggingConfig{
 			Level:            "info",

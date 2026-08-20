@@ -4,3 +4,10 @@
 # Локальный workspace-оверрайд для сборки без доступа к proxy.golang.org.
 go.work
 go.work.sum
+# Артефакты демонстрации
+/demo/.data/
+/demo/preview.html
+
+# go.sum создаётся первым `make deps` в окружении сборки: проект собирается
+# и там, где proxy.golang.org недоступен, а зафиксированные суммы этому мешают.
+go.sum

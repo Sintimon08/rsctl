@@ -1,0 +1,223 @@
+# =============================================================================
+#  Демонстрационная конфигурация RSctl.
+#
+#  Задача — показать панель в наполненном виде: разные протоколы, маршруты,
+#  ответы, TLS-конфигурации и включённые/выключенные слушатели.
+#
+#  ВНИМАНИЕ. Это конфигурация для локального просмотра, а не для эксплуатации:
+#    • управляющая плоскость работает без TLS (иначе браузер ругался бы на
+#      самоподписанный сертификат) и слушает только 127.0.0.1;
+#    • пароль и токен заданы открытым текстом и общеизвестны.
+#  Для реального стенда берите config.example.yaml.
+# =============================================================================
+
+data_dir: ./demo/.data
+
+control:
+  bind_addr: 127.0.0.1
+  port: 8443
+  # Без TLS — только ради того, чтобы браузер открыл панель без предупреждения.
+  tls_enabled: false
+
+admin:
+  username: admin
+  # Пароль открытым текстом допустим только здесь; при запуске он хэшируется.
+  password: demo
+  api_tokens: ["demo-token"]
+  session_ttl: 8h
+
+vault:
+  # Выключен: демонстрация не требует хранилища секретов.
+  # Раздел Vault в панели покажет состояние «disabled» — это тоже часть картины.
+  enabled: false
+
+performance:
+  reuse_port: true
+  acceptors_per_listener: 2
+
+logging:
+  level: info
+  recent_requests: 200
+  audit_file: ./demo/.data/audit.log
+
+state:
+  health:
+    ready: true
+    extra_latency_ms: 0
+    error_rate: 0
+    error_status: 503
+
+  # ---------------------------------------------------------------- ответы
+  responses:
+    - id: home
+      name: Главная страница
+      status_code: 200
+      content_type: "text/html; charset=utf-8"
+      body:
+        mode: inline
+        value: |
+          <!DOCTYPE html>
+          <html lang="ru"><head><meta charset="utf-8"><title>RSctl demo</title></head>
+          <body style="font-family:system-ui;padding:40px;background:#0f1419;color:#e4eaf0">
+            <h1>RSctl</h1>
+            <p>Демонстрационная мишень. Это страница, которую отдаёт слушатель <b>web</b>.</p>
+            <p>Её содержимое можно поменять прямо из панели: раздел «Ответы» →
+               «Быстрая правка содержимого» → идентификатор <code>home</code>.</p>
+          </body></html>
+
+    - id: ok
+      name: Короткий OK
+      status_code: 200
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "OK\n"}
+
+    - id: json-api
+      name: Ответ API
+      status_code: 200
+      content_type: application/json
+      headers:
+        - {name: X-Backend, value: rsctl-demo}
+        - {name: X-Region, value: local}
+      body: {mode: inline, value: '{"status":"ok","backend":"rsctl-demo"}'}
+
+    - id: payload-64k
+      name: Полезная нагрузка 64 КиБ
+      status_code: 200
+      content_type: application/octet-stream
+      body: {mode: generated, size_bytes: 65536}
+
+    - id: payload-1m
+      name: Полезная нагрузка 1 МиБ
+      status_code: 200
+      content_type: application/octet-stream
+      body: {mode: generated, size_bytes: 1048576}
+
+    - id: slow
+      name: Медленный бэкенд
+      status_code: 200
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "ответ с задержкой\n"}
+      delay_ms: 250
+      delay_jitter_ms: 150
+
+    - id: unavailable
+      name: Сервис недоступен
+      status_code: 503
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "service unavailable\n"}
+
+    - id: teapot
+      name: Чайник
+      status_code: 418
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "I am a teapot\n"}
+
+    - id: redirect
+      name: Перенаправление
+      status_code: 302
+      headers:
+        - {name: Location, value: /}
+      body: {mode: inline, value: ""}
+
+  # ---------------------------------------------------------------- TLS
+  tls:
+    - id: web-tls
+      name: Сертификат внешнего HTTPS
+      source: self_signed
+      common_name: rsctl.demo.local
+      alt_names: [localhost, demo]
+      ip_sans: [127.0.0.1]
+      ttl: 72h
+      min_version: "1.2"
+      alpn: [h2, http/1.1]
+
+    - id: internal-tls
+      name: Сертификат внутреннего контура
+      source: self_signed
+      common_name: internal.demo.local
+      ip_sans: [127.0.0.1]
+      ttl: 24h
+
+  # ---------------------------------------------------------------- слушатели
+  listeners:
+    - id: web
+      name: Основной HTTP
+      proto: http
+      bind_addr: 127.0.0.1
+      port: 8080
+      enabled: true
+      default_response_ref: home
+
+    - id: web-tls
+      name: HTTPS с HTTP/2
+      proto: https
+      bind_addr: 127.0.0.1
+      port: 8444
+      enabled: true
+      tls_ref: web-tls
+      default_response_ref: home
+
+    - id: web-h2c
+      name: HTTP/2 без TLS
+      proto: h2c
+      bind_addr: 127.0.0.1
+      port: 8081
+      enabled: true
+      default_response_ref: json-api
+
+    - id: tcp-echo
+      name: TCP echo
+      proto: tcp
+      bind_addr: 127.0.0.1
+      port: 9090
+      enabled: true
+      tcp_mode: echo
+
+    - id: tcp-banner
+      name: TCP с фиксированным баннером
+      proto: tcp
+      bind_addr: 127.0.0.1
+      port: 9092
+      enabled: true
+      tcp_mode: fixed
+      fixed_reply: "RSCTL-DEMO-BANNER v1\n"
+
+    - id: udp-echo
+      name: UDP echo
+      proto: udp
+      bind_addr: 127.0.0.1
+      port: 9091
+      enabled: true
+      udp_mode: echo
+
+    # Выключенный слушатель — чтобы в панели было видно состояние «выключен»
+    # и работала кнопка «Открыть».
+    - id: canary
+      name: Запасной порт (выключен)
+      proto: http
+      bind_addr: 127.0.0.1
+      port: 8082
+      enabled: false
+      default_response_ref: teapot
+
+    # ICMP требует прав root, поэтому в демонстрации выключен.
+    # Включить: sudo, и на Linux — sysctl net.ipv4.icmp_echo_ignore_all=1
+    - id: icmp
+      name: Ответы на ping (нужен root)
+      proto: icmp
+      bind_addr: 127.0.0.1
+      enabled: false
+
+  # ---------------------------------------------------------------- маршруты
+  routes:
+    - {id: root,     path: /,          match_type: exact,  response_ref: home,        enabled: true}
+    - {id: health,   path: /status,    match_type: exact,  response_ref: ok,          enabled: true}
+    - {id: api,      path: /api/,      match_type: prefix, response_ref: json-api,    enabled: true}
+    - {id: payload,  path: /payload,   match_type: exact,  response_ref: payload-64k, enabled: true}
+    - {id: big,      path: /payload/1m, match_type: exact, response_ref: payload-1m,  enabled: true, priority: 10}
+    - {id: slow,     path: /slow,      match_type: exact,  response_ref: slow,        enabled: true}
+    - {id: fail,     path: /fail,      match_type: exact,  response_ref: unavailable, enabled: true}
+    - {id: tea,      path: /tea,       match_type: exact,  response_ref: teapot,      enabled: true}
+    - {id: old,      path: /old,       match_type: exact,  response_ref: redirect,    enabled: true}
+    # Выключенный маршрут — видно состояние и работает переключатель.
+    - {id: regex-v1, path: "^/v1/.*",  match_type: regex,  response_ref: json-api,    enabled: false}

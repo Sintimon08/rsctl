@@ -66,7 +66,7 @@ section{display:none}
 section.on{display:block}
 
 /* ---- Карточки ---- */
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin-bottom:20px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:20px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
 .card .k{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}
 .card .v{font-size:24px;font-weight:600;margin-top:6px;font-variant-numeric:tabular-nums}
@@ -205,11 +205,13 @@ details.form .body{padding:0 16px 16px;border-top:1px solid var(--line);padding-
           <div class="field"><label>Идентификатор</label><input id="nl-id" placeholder="пусто — сгенерируется"></div>
           <div class="field"><label>Протокол</label><select id="nl-proto">
             <option value="http">http</option><option value="https">https (+HTTP/2)</option>
-            <option value="h2c">h2c (HTTP/2 без TLS)</option><option value="tcp">tcp</option>
+            <option value="h2c">h2c (HTTP/2 без TLS)</option>
+            <option value="grpc">grpc (health.v1, TLS по желанию)</option>
+            <option value="tcp">tcp</option>
             <option value="udp">udp</option><option value="icmp">icmp</option></select></div>
           <div class="field"><label>Адрес привязки</label><input id="nl-bind" value="0.0.0.0"></div>
           <div class="field"><label>Порт</label><input id="nl-port" type="number" value="8080"></div>
-          <div class="field"><label>TLS-конфигурация (для https)</label><input id="nl-tls" placeholder="id из раздела TLS"></div>
+          <div class="field"><label>TLS-конфигурация (обязательна для https, необязательна для grpc)</label><input id="nl-tls" placeholder="id из раздела TLS"></div>
           <div class="field"><label>Ответ по умолчанию</label><input id="nl-def" placeholder="id ответа"></div>
           <div class="field"><label>Режим TCP</label><select id="nl-tcpmode">
             <option value="">—</option><option value="echo">echo</option><option value="fixed">fixed</option>
@@ -217,6 +219,9 @@ details.form .body{padding:0 16px 16px;border-top:1px solid var(--line);padding-
           <div class="field"><label>Режим UDP</label><select id="nl-udpmode">
             <option value="">—</option><option value="echo">echo</option><option value="fixed">fixed</option>
             <option value="blackhole">blackhole</option></select></div>
+          <div class="field"><label>PROXY protocol</label><select id="nl-proxyproto">
+            <option value="">off</option><option value="optional">optional</option>
+            <option value="required">required</option></select></div>
           <div class="field"><label>Фиксированный ответ</label><input id="nl-fixed"></div>
           <div class="field"><label>Потери, %</label><input id="nl-drop" type="number" value="0"></div>
           <div class="field"><label>Задержка, мс</label><input id="nl-delay" type="number" value="0"></div>
@@ -845,6 +850,7 @@ async function createListener(){
   };
   if (val("nl-tcpmode")) body.tcp_mode = val("nl-tcpmode");
   if (val("nl-udpmode")) body.udp_mode = val("nl-udpmode");
+  if (val("nl-proxyproto")) body.proxy_protocol = val("nl-proxyproto");
   Object.keys(body).forEach(k => { if (body[k] === "") delete body[k]; });
   try{
     await api("/listeners", {method:"POST", body: JSON.stringify(body)});

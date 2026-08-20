@@ -72,7 +72,7 @@ func (t *tcpRunner) Start(ctx context.Context) error {
 			cancel()
 			return err
 		}
-		opened = append(opened, ln)
+		opened = append(opened, proxyWrap(ln, t.listener, t.deps))
 	}
 	t.lns = opened
 
@@ -87,7 +87,8 @@ func (t *tcpRunner) Start(ctx context.Context) error {
 	t.started = true
 	t.deps.Log.Info("слушатель запущен",
 		"слушатель", t.listener.ID, "протокол", "tcp",
-		"адрес", t.listener.Addr(), "режим", t.mode(), "сокетов", n)
+		"адрес", t.listener.Addr(), "режим", t.mode(), "сокетов", n,
+		"proxy_protocol", string(t.listener.ProxyProtocol))
 	return nil
 }
 

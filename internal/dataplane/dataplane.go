@@ -54,6 +54,11 @@ type Deps struct {
 	Log      *slog.Logger
 	Perf     config.PerfConfig
 	Observer Observer
+
+	// ServerID — как экземпляр называет себя в ответах.
+	ServerID string
+	// BackendHeader — имя заголовка с ServerID; пусто выключает его.
+	BackendHeader string
 }
 
 // Runner — единый интерфейс управляемого слушателя.
@@ -75,7 +80,10 @@ type Runner interface {
 // New создаёт слушатель по описанию.
 func New(l *model.Listener, deps Deps) (Runner, error) {
 	switch l.Proto {
-	case model.ProtoHTTP, model.ProtoHTTPS, model.ProtoH2C:
+	case model.ProtoHTTP, model.ProtoHTTPS, model.ProtoH2C, model.ProtoGRPC:
+		// gRPC обслуживается тем же стеком: это HTTP/2 с особой кадрировкой
+		// тела. Отдельный слушатель дублировал бы работу с сокетами, TLS,
+		// статистикой и корректной остановкой.
 		return newHTTPRunner(l, deps)
 	case model.ProtoTCP:
 		return newTCPRunner(l, deps), nil
