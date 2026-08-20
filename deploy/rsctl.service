@@ -1,0 +1,66 @@
+[Unit]
+Description=RSctl — управляемый сервер-мишень для нагрузочного тестирования
+Documentation=file:/usr/share/doc/rsctl/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rsctl
+Group=rsctl
+ExecStart=/usr/local/bin/rsctl --config /etc/rsctl/config.yaml
+
+# Перечитать конфигурацию и секреты без перезапуска.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# --- Секреты Vault ---
+# secret_id передаётся механизмом systemd-credentials, а не через окружение:
+# переменные окружения видны в /proc/<pid>/environ, файл credential — нет.
+# Раскомментируйте, когда включена интеграция с Vault:
+#LoadCredential=vault_secret_id:/etc/rsctl/vault_secret_id
+#Environment=VAULT_ADDR=https://vault.internal:8200
+#Environment=VAULT_CACERT=/etc/rsctl/vault-ca.pem
+#Environment=VAULT_NAMESPACE=
+
+# --- Права ---
+# CAP_NET_BIND_SERVICE — слушать порты ниже 1024.
+# CAP_NET_RAW         — сырой сокет для ответов на ICMP echo.
+# Полный root при этом не нужен.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+
+# --- Перезапуск ---
+Restart=on-failure
+RestartSec=2
+# Корректная остановка с дренажом соединений занимает до 30 секунд.
+TimeoutStopSec=45
+KillSignal=SIGTERM
+
+# --- Ресурсы ---
+# Под нагрузочным тестом открытых дескрипторов бывает очень много.
+LimitNOFILE=1048576
+LimitNPROC=65535
+
+# --- Изоляция файловой системы ---
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rsctl
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+# AF_NETLINK нужен для перечисления интерфейсов, AF_PACKET не требуется.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# --- Журналирование ---
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rsctl
+
+[Install]
+WantedBy=multi-user.target

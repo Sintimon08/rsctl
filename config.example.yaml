@@ -1,0 +1,322 @@
+# =============================================================================
+#  RSctl — управляемый сервер-мишень для нагрузочного тестирования
+#  Пример конфигурации. Скопируйте в /etc/rsctl/config.yaml и правьте под себя.
+# =============================================================================
+#
+#  О секретах. Этот файл не обязан их содержать. Порядок источников такой:
+#    1. Vault              (если vault.enabled: true)
+#    2. systemd-credential (для secret_id AppRole)
+#    3. переменные окружения
+#    4. значения из этого файла
+#  При сохранении конфигурации через API (POST /api/v1/config/save)
+#  все секреты вырезаются и в файл не попадают.
+
+# Каталог для журнала аудита и служебных данных.
+data_dir: /var/lib/rsctl
+
+# -----------------------------------------------------------------------------
+# Управляющая плоскость: REST API и админ-панель.
+# -----------------------------------------------------------------------------
+# Намеренно отделена от тестового трафика отдельным портом, а по умолчанию
+# слушает только петлевой интерфейс. Нагрузка не мешает управлению,
+# а управление недоступно из нагрузочной сети.
+control:
+  bind_addr: 127.0.0.1
+  port: 8443
+
+  # HTTPS для панели и API. Если файлы сертификата не заданы, при запуске
+  # выпускается самоподписанный (браузер предупредит о недоверенном соединении).
+  tls_enabled: true
+  tls_cert_file: ""
+  tls_key_file: ""
+  # Либо взять сертификат из общей TLS-конфигурации ниже (в т.ч. из Vault PKI):
+  tls_vault_ref: ""
+
+# -----------------------------------------------------------------------------
+# Доступ.
+# -----------------------------------------------------------------------------
+# Панель — логин и пароль (сессия в защищённой cookie + проверка CSRF).
+# API — bearer-токен. Токен не даёт войти в панель, сессия не годится для API.
+admin:
+  username: admin
+
+  # Хэш пароля. Получить: rsctl --hash-password 'пароль'
+  # Либо задать переменной RSCTL_ADMIN_PASSWORD_HASH,
+  # либо положить в Vault по пути kv/rsctl/admin.
+  password_hash: ""
+
+  # Пароль открытым текстом — только для лабораторного стенда.
+  # Хэшируется при запуске, после чего поле очищается в памяти.
+  password: ""
+
+  # Хэши токенов API. Получить пару «токен + хэш»: rsctl --gen-token
+  # Сам токен нигде не хранится — только его SHA-256.
+  api_token_hashes: []
+  # Токены открытым текстом (лаборатория); хэшируются при запуске.
+  api_tokens: []
+
+  session_ttl: 8h
+  # Блокировка источника после серии неудачных попыток входа.
+  max_login_attempts: 5
+  lockout_duration: 5m
+  # Ограничение частоты управляющих вызовов с одного адреса.
+  api_rate_limit_per_min: 600
+
+# -----------------------------------------------------------------------------
+# HashiCorp Vault.
+# -----------------------------------------------------------------------------
+vault:
+  enabled: false
+
+  # optional — при недоступности Vault сервис стартует на резервных значениях
+  #            и восстанавливает подключение в фоне. Мишень нагрузочного теста
+  #            обязана подниматься всегда, поэтому это значение по умолчанию.
+  # strict   — без Vault запуск запрещён (для контура, где секреты на диске
+  #            недопустимы).
+  mode: optional
+
+  address: https://vault.internal:8200
+  # Пространства имён существуют только в Vault Enterprise.
+  namespace: ""
+  ca_cert: /etc/rsctl/vault-ca.pem
+  # Отключение проверки сертификата Vault. Только для лаборатории:
+  # при запуске в журнал пишется явное предупреждение.
+  tls_skip_verify: false
+
+  auth:
+    # approle — рекомендуемый способ для служб на виртуальной машине.
+    method: approle
+
+    # role_id секретом не является и спокойно живёт в этом файле.
+    # Получить: vault read -field=role_id auth/approle/role/rsctl/role-id
+    role_id: ""
+
+    # Источник secret_id: systemd_credential | file | env
+    #
+    # systemd_credential — предпочтительный вариант. Файл кладётся systemd
+    # в приватный каталог процесса директивой LoadCredential=, и, в отличие
+    # от переменных окружения, не виден через /proc/<pid>/environ.
+    secret_id_source: systemd_credential
+    secret_id_ref: vault_secret_id
+
+    # secret_id доставлен в виде response-wrapped токена. Рекомендуемый способ:
+    #   vault write -wrap-ttl=120s -f auth/approle/role/rsctl/secret-id
+    # RSctl развернёт его при входе. Токен одноразовый, поэтому брокер
+    # (Ansible/Terraform/CI) должен обновлять файл перед каждым перезапуском.
+    wrapped: false
+
+    # Для method: token
+    token_source: env
+    token_ref: VAULT_TOKEN
+
+  # Расположение секретов в KV v2. Ожидаемая схема описана в deploy/vault-policy.hcl.
+  kv:
+    mount: kv
+    admin_path: rsctl/admin
+    api_tokens_path: rsctl/api-tokens
+    content_prefix: rsctl/content
+
+  # Выпуск TLS-сертификатов.
+  pki:
+    mount: pki
+    role: rsctl-role
+    # Доля прожитого срока, по достижении которой сертификат перевыпускается.
+    # 0.66 — примерно две трети срока жизни.
+    rotate_at_ratio: 0.66
+    # Случайный разброс момента ротации, чтобы несколько экземпляров
+    # не обращались к Vault одновременно.
+    rotate_jitter_ratio: 0.05
+    min_check_interval: 30s
+
+  # Период фонового перечитывания секретов из KV.
+  refresh_interval: 5m
+  request_timeout: 15s
+
+# -----------------------------------------------------------------------------
+# Производительность data-plane.
+# -----------------------------------------------------------------------------
+performance:
+  # 0 — оставить значение среды выполнения (обычно число ядер).
+  gomaxprocs: 0
+
+  # SO_REUSEPORT: несколько сокетов слушают один порт, ядро само распределяет
+  # входящие соединения между их очередями accept. Снимает конкуренцию за
+  # единственную очередь и заметно поднимает потолок по числу соединений.
+  reuse_port: true
+  # 0 — по числу ядер.
+  acceptors_per_listener: 0
+
+  read_timeout_ms: 15000
+  write_timeout_ms: 15000
+  idle_timeout_ms: 90000
+  read_header_timeout_ms: 5000
+  max_header_bytes: 1048576
+  disable_keep_alive: false
+
+  # Сколько ждать дренажа соединений при закрытии порта.
+  shutdown_grace_ms: 5000
+
+# -----------------------------------------------------------------------------
+# Журналирование.
+# -----------------------------------------------------------------------------
+logging:
+  level: info               # debug | info | warn | error
+
+  # Подробный журнал каждого входящего запроса. Под нагрузкой это дорого,
+  # поэтому по умолчанию выключено. Счётчики и метрики от этого не зависят.
+  request_log: false
+  request_log_sample: 1     # 1 — каждый запрос, N — каждый N-й
+
+  # Размер кольцевого буфера последних запросов для дашборда.
+  recent_requests: 200
+
+  audit_file: /var/lib/rsctl/audit.log
+  audit_ring: 1000
+
+# =============================================================================
+# Стартовое состояние data-plane.
+# Всё это меняется на лету через API и панель; здесь задаётся только то,
+# что должно существовать сразу после запуска.
+# =============================================================================
+state:
+  # Управляемое состояние «здоровья» — для проверки реакции балансировщика.
+  health:
+    ready: true             # false заставит /readyz отвечать 503
+    extra_latency_ms: 0     # искусственная задержка всех ответов
+    error_rate: 0           # доля ответов с ошибкой, 0..1
+    error_status: 503
+
+  # --- Описания ответов ---
+  responses:
+    - id: home
+      status_code: 200
+      content_type: "text/html; charset=utf-8"
+      body:
+        mode: inline        # inline | file | vault | generated
+        value: |
+          <!DOCTYPE html>
+          <html lang="ru"><head><meta charset="utf-8"><title>RSctl</title></head>
+          <body style="font-family:system-ui;padding:40px">
+            <h1>RSctl</h1>
+            <p>Управляемый сервер-мишень работает.</p>
+          </body></html>
+
+    - id: ok
+      status_code: 200
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "OK\n"}
+
+    # Ответ заданного размера — для измерения пропускной способности.
+    - id: payload-64k
+      status_code: 200
+      content_type: application/octet-stream
+      body: {mode: generated, size_bytes: 65536}
+
+    # Медленный ответ — имитация подтормаживающего бэкенда.
+    - id: slow
+      status_code: 200
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "медленный ответ\n"}
+      delay_ms: 200
+      delay_jitter_ms: 100
+
+    - id: unavailable
+      status_code: 503
+      content_type: text/plain; charset=utf-8
+      body: {mode: inline, value: "service unavailable\n"}
+
+  # --- TLS-конфигурации ---
+  tls:
+    - id: web-tls
+      # self_signed — для лаборатории; vault_pki — выпуск через Vault;
+      # vault_kv — готовая пара из KV; static — PEM прямо здесь.
+      source: self_signed
+      common_name: rsctl.local
+      alt_names: [localhost]
+      ip_sans: [127.0.0.1]
+      ttl: 72h
+      min_version: "1.2"
+      # ALPN по умолчанию — h2 и http/1.1, то есть HTTP/2 работает сразу.
+      alpn: [h2, http/1.1]
+
+  # --- Слушатели ---
+  listeners:
+    - id: web
+      name: Основной HTTP
+      proto: http
+      bind_addr: 0.0.0.0
+      port: 8080
+      enabled: true
+      default_response_ref: home
+
+    - id: web-tls
+      name: HTTPS с поддержкой HTTP/2
+      proto: https
+      bind_addr: 0.0.0.0
+      port: 8443
+      # Порт 8443 по умолчанию занят управляющей плоскостью — включите,
+      # предварительно изменив один из портов.
+      enabled: false
+      tls_ref: web-tls
+      default_response_ref: home
+
+    - id: web-h2c
+      name: HTTP/2 без TLS
+      proto: h2c
+      bind_addr: 0.0.0.0
+      port: 8081
+      enabled: false
+      default_response_ref: home
+
+    - id: tcp-echo
+      name: TCP echo
+      proto: tcp
+      bind_addr: 0.0.0.0
+      port: 9090
+      enabled: true
+      tcp_mode: echo        # echo | fixed | drain | reject
+
+    - id: udp-echo
+      name: UDP echo
+      proto: udp
+      bind_addr: 0.0.0.0
+      port: 9091
+      enabled: true
+      udp_mode: echo        # echo | fixed | blackhole
+
+    - id: icmp
+      name: Ответы на ping
+      proto: icmp
+      bind_addr: 0.0.0.0
+      # Требует CAP_NET_RAW. Кроме того, ядро отвечает на ping самостоятельно:
+      # чтобы отвечал только RSctl (и работала имитация потерь),
+      # установите sysctl net.ipv4.icmp_echo_ignore_all=1
+      enabled: false
+      drop_percent: 0
+      delay_ms: 0
+
+  # --- Маршруты ---
+  routes:
+    - id: root
+      path: /
+      match_type: exact     # exact | prefix | regex
+      response_ref: home
+      enabled: true
+
+    - id: api-ok
+      path: /api/
+      match_type: prefix
+      response_ref: ok
+      enabled: true
+
+    - id: payload
+      path: /payload
+      match_type: exact
+      response_ref: payload-64k
+      enabled: true
+
+    - id: slow
+      path: /slow
+      match_type: exact
+      response_ref: slow
+      enabled: true

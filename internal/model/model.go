@@ -1,0 +1,401 @@
+// Package model содержит доменные типы RSctl: слушатели, маршруты, ответы,
+// TLS-конфигурации. Типы намеренно просты и сериализуемы в JSON/YAML и не содержат
+// логики выполнения — она живёт в engine/dataplane.
+package model
+
+import (
+	"fmt"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Proto — протокол слушателя.
+type Proto string
+
+const (
+	// ProtoHTTP — plaintext HTTP/1.1.
+	ProtoHTTP Proto = "http"
+	// ProtoHTTPS — TLS, ALPN согласует h2 и http/1.1 (то есть HTTP/2 работает здесь).
+	ProtoHTTPS Proto = "https"
+	// ProtoH2C — plaintext HTTP/2 без TLS (prior knowledge + upgrade).
+	ProtoH2C Proto = "h2c"
+	// ProtoTCP — сырой TCP-слушатель.
+	ProtoTCP Proto = "tcp"
+	// ProtoUDP — UDP-слушатель.
+	ProtoUDP Proto = "udp"
+	// ProtoICMP — ответчик на ICMP echo (портов не имеет).
+	ProtoICMP Proto = "icmp"
+	// ProtoGRPC зарезервирован под grpc.health.v1 (v2, пока не реализован).
+	ProtoGRPC Proto = "grpc"
+)
+
+// IsHTTPFamily сообщает, обслуживается ли протокол HTTP-стеком.
+func (p Proto) IsHTTPFamily() bool {
+	switch p {
+	case ProtoHTTP, ProtoHTTPS, ProtoH2C:
+		return true
+	}
+	return false
+}
+
+// NeedsTLS сообщает, требуется ли слушателю TLS-конфигурация.
+func (p Proto) NeedsTLS() bool { return p == ProtoHTTPS }
+
+// UsesPort сообщает, осмыслено ли для протокола понятие порта.
+func (p Proto) UsesPort() bool { return p != ProtoICMP }
+
+// Valid проверяет, что протокол известен и поддержан в текущей версии.
+func (p Proto) Valid() error {
+	switch p {
+	case ProtoHTTP, ProtoHTTPS, ProtoH2C, ProtoTCP, ProtoUDP, ProtoICMP:
+		return nil
+	case ProtoGRPC:
+		return fmt.Errorf("протокол %q зарезервирован под будущую версию и пока не поддержан", p)
+	default:
+		return fmt.Errorf("неизвестный протокол %q", p)
+	}
+}
+
+// MatchType — способ сопоставления пути в маршруте.
+type MatchType string
+
+const (
+	MatchExact  MatchType = "exact"
+	MatchPrefix MatchType = "prefix"
+	MatchRegex  MatchType = "regex"
+)
+
+// BodyMode — источник тела ответа.
+type BodyMode string
+
+const (
+	// BodyInline — тело хранится прямо в описании ответа.
+	BodyInline BodyMode = "inline"
+	// BodyFile — тело читается из файла на диске.
+	BodyFile BodyMode = "file"
+	// BodyVault — тело берётся из Vault KV по ключу.
+	BodyVault BodyMode = "vault"
+	// BodyGenerated — тело генерируется заданного размера (для тестов пропускной способности).
+	BodyGenerated BodyMode = "generated"
+)
+
+// TLSSource — откуда берётся сертификат.
+type TLSSource string
+
+const (
+	TLSStatic     TLSSource = "static"
+	TLSVaultKV    TLSSource = "vault_kv"
+	TLSVaultPKI   TLSSource = "vault_pki"
+	TLSSelfSigned TLSSource = "self_signed"
+)
+
+// TCPMode — поведение сырого TCP-слушателя.
+type TCPMode string
+
+const (
+	// TCPEcho возвращает присланные байты обратно.
+	TCPEcho TCPMode = "echo"
+	// TCPFixed отвечает заданной строкой и закрывает соединение.
+	TCPFixed TCPMode = "fixed"
+	// TCPDrain принимает данные и молчит (чёрная дыра).
+	TCPDrain TCPMode = "drain"
+	// TCPReject немедленно закрывает соединение после accept.
+	TCPReject TCPMode = "reject"
+)
+
+// UDPMode — поведение UDP-слушателя.
+type UDPMode string
+
+const (
+	UDPEcho      UDPMode = "echo"
+	UDPFixed     UDPMode = "fixed"
+	UDPBlackhole UDPMode = "blackhole"
+)
+
+// Listener описывает один слушатель (открытый порт).
+type Listener struct {
+	ID       string `json:"id" yaml:"id"`
+	Name     string `json:"name,omitempty" yaml:"name,omitempty"`
+	Proto    Proto  `json:"proto" yaml:"proto"`
+	BindAddr string `json:"bind_addr" yaml:"bind_addr"`
+	Port     int    `json:"port" yaml:"port"`
+	Enabled  bool   `json:"enabled" yaml:"enabled"`
+
+	// TLSRef — идентификатор TLSConfig, обязателен для https.
+	TLSRef string `json:"tls_ref,omitempty" yaml:"tls_ref,omitempty"`
+
+	// DefaultResponseRef — ответ по умолчанию, если ни один маршрут не совпал (HTTP-семейство).
+	DefaultResponseRef string `json:"default_response_ref,omitempty" yaml:"default_response_ref,omitempty"`
+
+	// Параметры сырых протоколов.
+	TCPMode     TCPMode `json:"tcp_mode,omitempty" yaml:"tcp_mode,omitempty"`
+	UDPMode     UDPMode `json:"udp_mode,omitempty" yaml:"udp_mode,omitempty"`
+	FixedReply  string  `json:"fixed_reply,omitempty" yaml:"fixed_reply,omitempty"`
+	DropPercent int     `json:"drop_percent,omitempty" yaml:"drop_percent,omitempty"`
+	DelayMS     int     `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
+
+	// Таймауты HTTP-сервера; 0 — взять значение из глобальной конфигурации.
+	ReadTimeoutMS  int `json:"read_timeout_ms,omitempty" yaml:"read_timeout_ms,omitempty"`
+	WriteTimeoutMS int `json:"write_timeout_ms,omitempty" yaml:"write_timeout_ms,omitempty"`
+	IdleTimeoutMS  int `json:"idle_timeout_ms,omitempty" yaml:"idle_timeout_ms,omitempty"`
+
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// Addr возвращает адрес для bind в формате host:port.
+func (l *Listener) Addr() string {
+	host := l.BindAddr
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(l.Port))
+}
+
+// Validate проверяет внутреннюю консистентность слушателя.
+func (l *Listener) Validate() error {
+	if l.ID == "" {
+		return fmt.Errorf("listener: пустой id")
+	}
+	if err := l.Proto.Valid(); err != nil {
+		return fmt.Errorf("listener %s: %w", l.ID, err)
+	}
+	if l.Proto.UsesPort() {
+		if l.Port < 1 || l.Port > 65535 {
+			return fmt.Errorf("listener %s: порт %d вне диапазона 1..65535", l.ID, l.Port)
+		}
+	}
+	if l.BindAddr != "" && l.BindAddr != "0.0.0.0" && l.BindAddr != "::" {
+		if net.ParseIP(l.BindAddr) == nil {
+			return fmt.Errorf("listener %s: bind_addr %q не является IP-адресом", l.ID, l.BindAddr)
+		}
+	}
+	if l.Proto.NeedsTLS() && l.TLSRef == "" {
+		return fmt.Errorf("listener %s: для протокола https обязателен tls_ref", l.ID)
+	}
+	if l.DropPercent < 0 || l.DropPercent > 100 {
+		return fmt.Errorf("listener %s: drop_percent должен быть в диапазоне 0..100", l.ID)
+	}
+	switch l.Proto {
+	case ProtoTCP:
+		switch l.TCPMode {
+		case "", TCPEcho, TCPFixed, TCPDrain, TCPReject:
+		default:
+			return fmt.Errorf("listener %s: неизвестный tcp_mode %q", l.ID, l.TCPMode)
+		}
+	case ProtoUDP:
+		switch l.UDPMode {
+		case "", UDPEcho, UDPFixed, UDPBlackhole:
+		default:
+			return fmt.Errorf("listener %s: неизвестный udp_mode %q", l.ID, l.UDPMode)
+		}
+	}
+	return nil
+}
+
+// Header — пара заголовка ответа.
+type Header struct {
+	Name  string `json:"name" yaml:"name"`
+	Value string `json:"value" yaml:"value"`
+}
+
+// Body описывает источник тела ответа.
+type Body struct {
+	Mode BodyMode `json:"mode" yaml:"mode"`
+	// Value интерпретируется в зависимости от Mode:
+	// inline — само тело; file — путь; vault — ключ в KV content_prefix.
+	Value string `json:"value,omitempty" yaml:"value,omitempty"`
+	// SizeBytes используется при Mode == generated.
+	SizeBytes int `json:"size_bytes,omitempty" yaml:"size_bytes,omitempty"`
+}
+
+// Response описывает, что именно вернуть клиенту.
+type Response struct {
+	ID          string   `json:"id" yaml:"id"`
+	Name        string   `json:"name,omitempty" yaml:"name,omitempty"`
+	StatusCode  int      `json:"status_code" yaml:"status_code"`
+	ContentType string   `json:"content_type,omitempty" yaml:"content_type,omitempty"`
+	Headers     []Header `json:"headers,omitempty" yaml:"headers,omitempty"`
+	Body        Body     `json:"body" yaml:"body"`
+
+	// Искусственная задержка ответа: фиксированная часть плюс случайный джиттер.
+	DelayMS       int `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
+	DelayJitterMS int `json:"delay_jitter_ms,omitempty" yaml:"delay_jitter_ms,omitempty"`
+
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// Validate проверяет описание ответа.
+func (r *Response) Validate() error {
+	if r.ID == "" {
+		return fmt.Errorf("response: пустой id")
+	}
+	if r.StatusCode < 100 || r.StatusCode > 599 {
+		return fmt.Errorf("response %s: код ответа %d вне диапазона 100..599", r.ID, r.StatusCode)
+	}
+	switch r.Body.Mode {
+	case "", BodyInline, BodyFile, BodyVault:
+	case BodyGenerated:
+		if r.Body.SizeBytes < 0 {
+			return fmt.Errorf("response %s: size_bytes не может быть отрицательным", r.ID)
+		}
+		const maxGenerated = 256 << 20 // 256 МиБ — защита от случайного OOM
+		if r.Body.SizeBytes > maxGenerated {
+			return fmt.Errorf("response %s: size_bytes %d превышает лимит %d", r.ID, r.Body.SizeBytes, maxGenerated)
+		}
+	default:
+		return fmt.Errorf("response %s: неизвестный режим тела %q", r.ID, r.Body.Mode)
+	}
+	if r.DelayMS < 0 || r.DelayJitterMS < 0 {
+		return fmt.Errorf("response %s: задержка не может быть отрицательной", r.ID)
+	}
+	for _, h := range r.Headers {
+		if strings.TrimSpace(h.Name) == "" {
+			return fmt.Errorf("response %s: пустое имя заголовка", r.ID)
+		}
+	}
+	return nil
+}
+
+// Route связывает входящий запрос с ответом.
+type Route struct {
+	ID string `json:"id" yaml:"id"`
+	// ListenerID пуст для глобального маршрута (действует на всех HTTP-слушателях).
+	ListenerID string `json:"listener_id,omitempty" yaml:"listener_id,omitempty"`
+	// Method пуст — совпадает с любым методом.
+	Method      string    `json:"method,omitempty" yaml:"method,omitempty"`
+	Path        string    `json:"path" yaml:"path"`
+	MatchType   MatchType `json:"match_type" yaml:"match_type"`
+	ResponseRef string    `json:"response_ref" yaml:"response_ref"`
+	// Priority: больше — важнее. При равенстве приоритета выигрывает более специфичное совпадение.
+	Priority  int       `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Enabled   bool      `json:"enabled" yaml:"enabled"`
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// Validate проверяет маршрут.
+func (r *Route) Validate() error {
+	if r.ID == "" {
+		return fmt.Errorf("route: пустой id")
+	}
+	if r.Path == "" {
+		return fmt.Errorf("route %s: пустой путь", r.ID)
+	}
+	switch r.MatchType {
+	case MatchExact, MatchPrefix:
+	case MatchRegex:
+		if _, err := regexp.Compile(r.Path); err != nil {
+			return fmt.Errorf("route %s: некорректное регулярное выражение: %w", r.ID, err)
+		}
+	default:
+		return fmt.Errorf("route %s: неизвестный match_type %q", r.ID, r.MatchType)
+	}
+	if r.ResponseRef == "" {
+		return fmt.Errorf("route %s: не задан response_ref", r.ID)
+	}
+	if r.Method != "" && strings.ToUpper(r.Method) != r.Method {
+		return fmt.Errorf("route %s: метод должен быть в верхнем регистре", r.ID)
+	}
+	return nil
+}
+
+// TLSConfig описывает источник и параметры TLS-сертификата.
+type TLSConfig struct {
+	ID     string    `json:"id" yaml:"id"`
+	Name   string    `json:"name,omitempty" yaml:"name,omitempty"`
+	Source TLSSource `json:"source" yaml:"source"`
+
+	// Для source == static: PEM прямо в конфиге (в persist не сохраняется, если пришло из Vault).
+	CertPEM string `json:"cert_pem,omitempty" yaml:"cert_pem,omitempty"`
+	KeyPEM  string `json:"key_pem,omitempty" yaml:"key_pem,omitempty"`
+
+	// Для source == vault_kv: путь внутри KV-mount.
+	VaultKVPath string `json:"vault_kv_path,omitempty" yaml:"vault_kv_path,omitempty"`
+
+	// Для source == vault_pki / self_signed.
+	CommonName string   `json:"common_name,omitempty" yaml:"common_name,omitempty"`
+	AltNames   []string `json:"alt_names,omitempty" yaml:"alt_names,omitempty"`
+	IPSans     []string `json:"ip_sans,omitempty" yaml:"ip_sans,omitempty"`
+	TTL        string   `json:"ttl,omitempty" yaml:"ttl,omitempty"`
+
+	MinVersion string   `json:"min_version,omitempty" yaml:"min_version,omitempty"` // "1.2" | "1.3"
+	ALPN       []string `json:"alpn,omitempty" yaml:"alpn,omitempty"`
+
+	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// Validate проверяет TLS-конфигурацию.
+func (t *TLSConfig) Validate() error {
+	if t.ID == "" {
+		return fmt.Errorf("tls: пустой id")
+	}
+	switch t.Source {
+	case TLSStatic:
+		if t.CertPEM == "" || t.KeyPEM == "" {
+			return fmt.Errorf("tls %s: для source=static нужны cert_pem и key_pem", t.ID)
+		}
+	case TLSVaultKV:
+		if t.VaultKVPath == "" {
+			return fmt.Errorf("tls %s: для source=vault_kv нужен vault_kv_path", t.ID)
+		}
+	case TLSVaultPKI:
+		if t.CommonName == "" {
+			return fmt.Errorf("tls %s: для source=vault_pki нужен common_name", t.ID)
+		}
+	case TLSSelfSigned:
+		if t.CommonName == "" {
+			return fmt.Errorf("tls %s: для source=self_signed нужен common_name", t.ID)
+		}
+	default:
+		return fmt.Errorf("tls %s: неизвестный source %q", t.ID, t.Source)
+	}
+	switch t.MinVersion {
+	case "", "1.2", "1.3":
+	default:
+		return fmt.Errorf("tls %s: min_version должен быть 1.2 или 1.3", t.ID)
+	}
+	for _, ip := range t.IPSans {
+		if net.ParseIP(ip) == nil {
+			return fmt.Errorf("tls %s: ip_san %q не является IP-адресом", t.ID, ip)
+		}
+	}
+	return nil
+}
+
+// HealthState описывает искусственно управляемое состояние «здоровья» бэкенда.
+// Используется, чтобы проверять реакцию балансировщика на деградацию и отказ.
+type HealthState struct {
+	Ready bool `json:"ready" yaml:"ready"`
+	// ExtraLatencyMS добавляется ко всем HTTP-ответам.
+	ExtraLatencyMS int `json:"extra_latency_ms" yaml:"extra_latency_ms"`
+	// ErrorRate — доля запросов (0..1), на которые вернётся ErrorStatus.
+	ErrorRate float64 `json:"error_rate" yaml:"error_rate"`
+	// ErrorStatus — код, возвращаемый при срабатывании ErrorRate.
+	ErrorStatus int `json:"error_status" yaml:"error_status"`
+}
+
+// Validate проверяет параметры деградации.
+func (h *HealthState) Validate() error {
+	if h.ExtraLatencyMS < 0 {
+		return fmt.Errorf("health: extra_latency_ms не может быть отрицательным")
+	}
+	if h.ErrorRate < 0 || h.ErrorRate > 1 {
+		return fmt.Errorf("health: error_rate должен быть в диапазоне 0..1")
+	}
+	if h.ErrorStatus != 0 && (h.ErrorStatus < 100 || h.ErrorStatus > 599) {
+		return fmt.Errorf("health: error_status %d вне диапазона 100..599", h.ErrorStatus)
+	}
+	return nil
+}
+
+// Snapshot — полный слепок управляемого состояния сервера.
+// Используется для экспорта конфигурации и для persist на диск.
+type Snapshot struct {
+	Listeners []*Listener  `json:"listeners" yaml:"listeners"`
+	Routes    []*Route     `json:"routes" yaml:"routes"`
+	Responses []*Response  `json:"responses" yaml:"responses"`
+	TLS       []*TLSConfig `json:"tls" yaml:"tls"`
+	Health    HealthState  `json:"health" yaml:"health"`
+}

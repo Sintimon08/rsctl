@@ -1,0 +1,451 @@
+package dataplane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+
+	"github.com/rsctl/rsctl/internal/certstore"
+	"github.com/rsctl/rsctl/internal/metrics"
+	"github.com/rsctl/rsctl/internal/model"
+	"github.com/rsctl/rsctl/internal/router"
+)
+
+// Встроенные health-эндпоинты.
+//
+// Они обрабатываются после пользовательских маршрутов, поэтому их можно
+// переопределить, но раньше ответа по умолчанию, чтобы тот их не затенял.
+const (
+	pathHealthz = "/healthz"
+	pathLivez   = "/livez"
+	pathReadyz  = "/readyz"
+)
+
+// httpRunner обслуживает слушатель HTTP-семейства.
+type httpRunner struct {
+	listener *model.Listener
+	deps     Deps
+	proto    model.Proto
+	addr     string
+
+	stats  *metrics.Stats
+	global *metrics.Stats
+	holder *certstore.Holder
+
+	mu        sync.Mutex
+	servers   []*http.Server
+	rawListen []net.Listener
+	wg        sync.WaitGroup
+	started   bool
+}
+
+// newHTTPRunner готовит слушатель HTTP/HTTPS/H2C.
+func newHTTPRunner(l *model.Listener, deps Deps) (*httpRunner, error) {
+	r := &httpRunner{
+		listener: l,
+		deps:     deps,
+		proto:    l.Proto,
+		addr:     l.Addr(),
+		stats:    deps.Metrics.Listener(l.ID),
+		global:   &deps.Metrics.Global,
+	}
+	if l.Proto == model.ProtoHTTPS {
+		r.holder = ensureCerts(deps.Certs, l.TLSRef)
+		if r.holder == nil {
+			return nil, fmt.Errorf("слушатель %s: не удалось получить держатель сертификата %q", l.ID, l.TLSRef)
+		}
+	}
+	return r, nil
+}
+
+func (h *httpRunner) ID() string         { return h.listener.ID }
+func (h *httpRunner) Proto() model.Proto { return h.proto }
+func (h *httpRunner) Addr() string       { return h.addr }
+
+// Start поднимает сокеты и запускает обслуживание.
+//
+// Сокеты открываются синхронно: если порт занят, вызывающий получит ошибку
+// сразу и сможет вернуть её в API, а не узнать о проблеме из журнала.
+func (h *httpRunner) Start(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.started {
+		return nil
+	}
+
+	n := acceptorCount(h.deps.Perf)
+	// Несколько сокетов на один порт имеют смысл только с SO_REUSEPORT.
+	perf := h.deps.Perf
+	handler := h.buildHandler()
+
+	var opened []net.Listener
+	cleanup := func() {
+		for _, ln := range opened {
+			ln.Close()
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		ln, err := listenTCP(ctx, h.addr, perf.ReusePort)
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("слушатель %s: не удалось открыть %s: %w", h.listener.ID, h.addr, err)
+		}
+		opened = append(opened, ln)
+	}
+
+	for _, ln := range opened {
+		srv := h.buildServer(handler)
+		h.servers = append(h.servers, srv)
+		h.rawListen = append(h.rawListen, ln)
+
+		h.wg.Add(1)
+		go func(s *http.Server, l net.Listener) {
+			defer h.wg.Done()
+			var err error
+			if h.proto == model.ProtoHTTPS {
+				// Сертификат и ключ берутся из держателя через GetCertificate,
+				// поэтому файлы здесь не указываются.
+				err = s.ServeTLS(l, "", "")
+			} else {
+				err = s.Serve(l)
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				h.deps.Log.Error("слушатель завершился с ошибкой",
+					"слушатель", h.listener.ID, "адрес", h.addr, "ошибка", err)
+			}
+		}(srv, ln)
+	}
+
+	h.started = true
+	h.deps.Log.Info("слушатель запущен",
+		"слушатель", h.listener.ID, "протокол", string(h.proto),
+		"адрес", h.addr, "сокетов", n)
+	return nil
+}
+
+// buildServer собирает http.Server с настроенными таймаутами.
+func (h *httpRunner) buildServer(handler http.Handler) *http.Server {
+	perf := h.deps.Perf
+	srv := &http.Server{
+		Handler:           handler,
+		ReadTimeout:       timeoutOr(h.listener.ReadTimeoutMS, perf.ReadTimeoutMS),
+		WriteTimeout:      timeoutOr(h.listener.WriteTimeoutMS, perf.WriteTimeoutMS),
+		IdleTimeout:       timeoutOr(h.listener.IdleTimeoutMS, perf.IdleTimeoutMS),
+		ReadHeaderTimeout: timeoutOr(0, perf.ReadHeaderTimeoutMS),
+		MaxHeaderBytes:    perf.MaxHeaderBytes,
+		// Журнал ошибок сервера направляем в никуда: под нагрузочным тестом
+		// шумные сообщения о разорванных клиентом соединениях бесполезны и дороги.
+		ErrorLog: nil,
+	}
+	if perf.DisableKeepAlive {
+		srv.SetKeepAlivesEnabled(false)
+	}
+
+	// Учёт активных соединений ведётся хуком состояния соединения.
+	srv.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			h.stats.ActiveConns.Inc()
+			h.global.ActiveConns.Inc()
+			h.stats.AcceptedConns.Inc()
+		case http.StateHijacked, http.StateClosed:
+			h.stats.ActiveConns.Dec()
+			h.global.ActiveConns.Dec()
+		}
+	}
+
+	if h.proto == model.ProtoHTTPS {
+		srv.TLSConfig = certstore.TLSConfig(h.holder, "", nil)
+		// Явно включаем поддержку HTTP/2 поверх TLS.
+		if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
+			h.deps.Log.Warn("не удалось настроить HTTP/2", "слушатель", h.listener.ID, "ошибка", err)
+		}
+	}
+	return srv
+}
+
+// buildHandler возвращает обработчик, при необходимости обёрнутый в h2c.
+func (h *httpRunner) buildHandler() http.Handler {
+	var handler http.Handler = http.HandlerFunc(h.serve)
+	if h.proto == model.ProtoH2C {
+		// h2c — HTTP/2 без TLS: поддерживает и prior knowledge, и Upgrade.
+		handler = h2c.NewHandler(handler, &http2.Server{})
+	}
+	return handler
+}
+
+// Stop корректно останавливает слушатель, дожидаясь дренажа соединений.
+func (h *httpRunner) Stop(ctx context.Context) error {
+	h.mu.Lock()
+	servers := h.servers
+	h.servers = nil
+	h.rawListen = nil
+	h.started = false
+	h.mu.Unlock()
+
+	if len(servers) == 0 {
+		return nil
+	}
+
+	grace := time.Duration(h.deps.Perf.ShutdownGraceMS) * time.Millisecond
+	if grace <= 0 {
+		grace = 5 * time.Second
+	}
+	shutdownCtx, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+
+	var firstErr error
+	for _, s := range servers {
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			// По истечении отведённого времени закрываем принудительно,
+			// иначе зависшее соединение заблокировало бы освобождение порта.
+			_ = s.Close()
+			if firstErr == nil && !errors.Is(err, context.DeadlineExceeded) {
+				firstErr = err
+			}
+		}
+	}
+	h.wg.Wait()
+	h.deps.Log.Info("слушатель остановлен", "слушатель", h.listener.ID, "адрес", h.addr)
+	return firstErr
+}
+
+// respWriter перехватывает код ответа и объём переданных данных.
+type respWriter struct {
+	http.ResponseWriter
+	status  int
+	written int64
+}
+
+func (w *respWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *respWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.written += int64(n)
+	return n, err
+}
+
+// Flush пробрасывает сброс буфера, если нижележащий писатель это умеет.
+func (w *respWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// serve — горячий путь обработки HTTP-запроса.
+//
+// Здесь нет ни одной блокировки: снимок маршрутов читается атомарно, счётчики
+// атомарные, тело ответа уже материализовано на этапе сборки снимка.
+func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	snap := h.deps.Router.Load()
+
+	rw := &respWriter{ResponseWriter: w}
+	path := r.URL.Path
+
+	var (
+		routeID  string
+		rtStats  *metrics.Stats
+		resp     *router.CompiledResponse
+		isHealth bool
+	)
+
+	// 1. Пользовательские маршруты имеют наивысший приоритет.
+	if rt := snap.LookupRoute(h.listener.ID, r.Method, path); rt != nil {
+		resp = rt.Response
+		routeID = rt.ID
+		rtStats = rt.Stats
+	} else if path == pathHealthz || path == pathLivez || path == pathReadyz {
+		// 2. Встроенные health-эндпоинты.
+		isHealth = true
+		h.serveBuiltinHealth(rw, path, snap)
+	} else {
+		// 3. Ответ по умолчанию.
+		resp = snap.DefaultResponse(h.listener.ID)
+	}
+
+	if !isHealth {
+		h.applyResponse(rw, r, snap, resp)
+	}
+
+	// Учёт результатов.
+	dur := time.Since(start)
+	status := rw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	bytesIn := r.ContentLength
+	if bytesIn < 0 {
+		bytesIn = 0
+	}
+
+	h.stats.Requests.Inc()
+	h.stats.BytesIn.Add(bytesIn)
+	h.stats.BytesOut.Add(rw.written)
+	h.stats.ObserveStatus(status)
+	h.stats.Latency.Observe(dur)
+
+	h.global.Requests.Inc()
+	h.global.BytesIn.Add(bytesIn)
+	h.global.BytesOut.Add(rw.written)
+	h.global.ObserveStatus(status)
+	h.global.Latency.Observe(dur)
+
+	if status >= 500 {
+		h.stats.Errors.Inc()
+		h.global.Errors.Inc()
+	}
+	if rtStats != nil {
+		rtStats.Requests.Inc()
+		rtStats.ObserveStatus(status)
+		rtStats.BytesOut.Add(rw.written)
+		rtStats.Latency.Observe(dur)
+	}
+
+	if obs := h.deps.Observer; obs != nil {
+		obs.ObserveRequest(RequestRecord{
+			Time:       start,
+			ListenerID: h.listener.ID,
+			Proto:      protoLabel(r),
+			Remote:     r.RemoteAddr,
+			Method:     r.Method,
+			Path:       path,
+			Status:     status,
+			RouteID:    routeID,
+			BytesIn:    bytesIn,
+			BytesOut:   rw.written,
+			DurationMS: float64(dur.Microseconds()) / 1000,
+		})
+	}
+}
+
+// serveBuiltinHealth обслуживает встроенные проверки состояния.
+//
+// /healthz и /livez отвечают, что процесс жив. /readyz отражает управляемый
+// признак готовности: переключив его через API, можно проверить, как
+// балансировщик выводит бэкенд из ротации, не останавливая сам сервис.
+func (h *httpRunner) serveBuiltinHealth(w *respWriter, path string, snap *router.Snapshot) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+
+	if path == pathReadyz && !snap.Health.Ready {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("not ready\n"))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok\n"))
+}
+
+// applyResponse отдаёт клиенту подготовленный ответ с учётом эмуляции деградации.
+func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.Snapshot, resp *router.CompiledResponse) {
+	health := snap.Health
+
+	// Эмуляция повышенной латентности бэкенда.
+	if health.ExtraLatencyMS > 0 {
+		sleepFor(time.Duration(health.ExtraLatencyMS) * time.Millisecond)
+	}
+
+	// Эмуляция доли ошибочных ответов.
+	if health.ErrorRate > 0 && rand.Float64() < health.ErrorRate {
+		code := health.ErrorStatus
+		if code == 0 {
+			code = http.StatusServiceUnavailable
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(code)
+		w.Write([]byte("injected failure\n"))
+		return
+	}
+
+	if resp == nil {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte("404 not found\n"))
+		return
+	}
+
+	// Собственная задержка ответа плюс случайный разброс.
+	if d := responseDelay(resp); d > 0 {
+		sleepFor(d)
+	}
+
+	hdr := w.Header()
+	if resp.ContentType != "" {
+		hdr.Set("Content-Type", resp.ContentType)
+	}
+	for _, kv := range resp.Headers {
+		hdr.Set(kv.Name, kv.Value)
+	}
+	// Явная длина позволяет клиенту переиспользовать соединение
+	// и избавляет от chunked-кодирования.
+	if len(resp.Body) > 0 {
+		hdr.Set("Content-Length", strconv.Itoa(len(resp.Body)))
+	}
+
+	w.WriteHeader(resp.StatusCode)
+
+	// Для HEAD и кодов без тела содержимое не отправляется.
+	if r.Method == http.MethodHead || !bodyAllowed(resp.StatusCode) {
+		return
+	}
+	if len(resp.Body) > 0 {
+		w.Write(resp.Body)
+	}
+}
+
+// responseDelay вычисляет итоговую задержку с учётом джиттера.
+func responseDelay(resp *router.CompiledResponse) time.Duration {
+	d := time.Duration(resp.DelayMS) * time.Millisecond
+	if resp.DelayJitterMS > 0 {
+		d += time.Duration(rand.IntN(resp.DelayJitterMS)) * time.Millisecond
+	}
+	return d
+}
+
+// sleepFor выдерживает паузу.
+func sleepFor(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	<-t.C
+	t.Stop()
+}
+
+// bodyAllowed сообщает, допускает ли код ответа наличие тела.
+func bodyAllowed(status int) bool {
+	switch {
+	case status >= 100 && status < 200:
+		return false
+	case status == http.StatusNoContent, status == http.StatusNotModified:
+		return false
+	}
+	return true
+}
+
+// protoLabel возвращает версию протокола запроса для журнала.
+func protoLabel(r *http.Request) string {
+	if r.TLS != nil {
+		return r.Proto + "+tls"
+	}
+	return r.Proto
+}

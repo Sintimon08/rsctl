@@ -1,0 +1,6 @@
+/bin/
+/dist/
+/rsctl
+# Локальный workspace-оверрайд для сборки без доступа к proxy.golang.org.
+go.work
+go.work.sum

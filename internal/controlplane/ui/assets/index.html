@@ -1,0 +1,1062 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSctl — панель управления</title>
+<style>
+:root{
+  --bg:#0f1419; --panel:#161d26; --panel2:#1c2632; --line:#26323f;
+  --fg:#e4eaf0; --muted:#8b9bad; --accent:#4d9de0; --accent2:#3d7fb8;
+  --ok:#3fb950; --warn:#d29922; --err:#f05252; --chip:#22303d;
+  --radius:8px; --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: light){
+  :root{ --bg:#f4f6f8; --panel:#fff; --panel2:#f7f9fb; --line:#dde3ea;
+         --fg:#16212e; --muted:#5d6b7d; --chip:#eef2f6; }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  font-size:14px;line-height:1.5}
+a{color:var(--accent)}
+button{font:inherit;cursor:pointer}
+input,select,textarea{font:inherit;color:var(--fg);background:var(--panel2);
+  border:1px solid var(--line);border-radius:6px;padding:7px 9px;width:100%}
+textarea{font-family:var(--mono);font-size:13px;min-height:120px;resize:vertical}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
+
+.btn{background:var(--accent);color:#fff;border:none;border-radius:6px;padding:8px 14px;font-weight:500}
+.btn:hover{background:var(--accent2)}
+.btn.sec{background:var(--chip);color:var(--fg);border:1px solid var(--line)}
+.btn.sec:hover{background:var(--line)}
+.btn.danger{background:var(--err)}
+.btn.sm{padding:4px 9px;font-size:12.5px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* ---- Вход ---- */
+#login{display:none;min-height:100vh;place-items:center}
+#login.on{display:grid}
+.loginbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:32px;width:min(380px,92vw)}
+.loginbox h1{margin:0 0 4px;font-size:20px}
+.loginbox p{margin:0 0 22px;color:var(--muted);font-size:13px}
+.field{margin-bottom:14px}
+.field label{display:block;margin-bottom:5px;font-size:12.5px;color:var(--muted)}
+
+/* ---- Каркас ---- */
+#app{display:none;min-height:100vh;grid-template-columns:210px 1fr}
+#app.on{display:grid}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:16px 0;
+  display:flex;flex-direction:column}
+.brand{padding:0 18px 16px;border-bottom:1px solid var(--line);margin-bottom:10px}
+.brand b{font-size:16px;letter-spacing:.4px}
+.brand span{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+nav{flex:1;display:flex;flex-direction:column;gap:1px;padding:0 8px}
+nav button{background:none;border:none;color:var(--muted);text-align:left;
+  padding:9px 12px;border-radius:6px;font-size:13.5px}
+nav button:hover{background:var(--panel2);color:var(--fg)}
+nav button.on{background:var(--accent);color:#fff}
+.side-foot{padding:12px 18px 0;border-top:1px solid var(--line);margin-top:10px;
+  color:var(--muted);font-size:11.5px}
+main{padding:22px 26px;overflow-x:auto}
+h2{margin:0 0 4px;font-size:19px}
+.sub{color:var(--muted);font-size:13px;margin:0 0 20px}
+section{display:none}
+section.on{display:block}
+
+/* ---- Карточки ---- */
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin-bottom:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}
+.card .k{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}
+.card .v{font-size:24px;font-weight:600;margin-top:6px;font-variant-numeric:tabular-nums}
+.card .v small{font-size:13px;color:var(--muted);font-weight:400}
+
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:16px;margin-bottom:18px}
+.panel h3{margin:0 0 12px;font-size:14.5px;font-weight:600}
+.panel h3 .hint{font-weight:400;color:var(--muted);font-size:12.5px;margin-left:8px}
+
+/* ---- Таблицы ---- */
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:11.5px;
+  text-transform:uppercase;letter-spacing:.4px;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+td.mono,.mono{font-family:var(--mono);font-size:12.5px}
+.empty{color:var(--muted);padding:18px 10px;text-align:center;font-size:13px}
+
+.chip{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11.5px;
+  background:var(--chip);border:1px solid var(--line)}
+.chip.ok{background:rgba(63,185,80,.15);color:var(--ok);border-color:rgba(63,185,80,.3)}
+.chip.warn{background:rgba(210,153,34,.15);color:var(--warn);border-color:rgba(210,153,34,.3)}
+.chip.err{background:rgba(240,82,82,.15);color:var(--err);border-color:rgba(240,82,82,.3)}
+.chip.off{opacity:.65}
+
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.spread{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+
+canvas{width:100%;height:170px;display:block}
+
+#toast{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:50}
+.toast{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:6px;padding:11px 15px;max-width:400px;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.3)}
+.toast.err{border-left-color:var(--err)}
+.toast.ok{border-left-color:var(--ok)}
+
+details.form{border:1px solid var(--line);border-radius:var(--radius);padding:0;margin-bottom:14px;background:var(--panel)}
+details.form summary{padding:11px 16px;cursor:pointer;font-weight:500;font-size:13.5px;user-select:none}
+details.form .body{padding:0 16px 16px;border-top:1px solid var(--line);padding-top:14px}
+
+.warnbar{background:rgba(210,153,34,.12);border:1px solid rgba(210,153,34,.3);
+  color:var(--warn);border-radius:6px;padding:10px 14px;margin-bottom:16px;font-size:13px}
+.note{color:var(--muted);font-size:12.5px;margin-top:8px}
+.err-text{color:var(--err);font-size:12.5px;margin-top:8px;min-height:17px}
+</style>
+</head>
+<body>
+
+<!-- ============ ВХОД ============ -->
+<div id="login">
+  <form class="loginbox" onsubmit="doLogin(event)">
+    <h1>RSctl</h1>
+    <p>Управляемый сервер-мишень. Войдите для доступа к панели.</p>
+    <div class="field">
+      <label for="u">Имя пользователя</label>
+      <input id="u" autocomplete="username" autofocus required>
+    </div>
+    <div class="field">
+      <label for="p">Пароль</label>
+      <input id="p" type="password" autocomplete="current-password" required>
+    </div>
+    <button class="btn" style="width:100%" type="submit">Войти</button>
+    <div class="err-text" id="loginErr"></div>
+  </form>
+</div>
+
+<!-- ============ ПРИЛОЖЕНИЕ ============ -->
+<div id="app">
+  <aside>
+    <div class="brand"><b>RSctl</b><span id="verLine">—</span></div>
+    <nav>
+      <button data-t="dash" class="on">Дашборд</button>
+      <button data-t="listeners">Слушатели</button>
+      <button data-t="routes">Маршруты</button>
+      <button data-t="responses">Ответы</button>
+      <button data-t="tls">TLS</button>
+      <button data-t="vault">Vault</button>
+      <button data-t="health">Здоровье</button>
+      <button data-t="requests">Запросы</button>
+      <button data-t="servers">Серверы</button>
+      <button data-t="audit">Аудит</button>
+    </nav>
+    <div class="side-foot">
+      <div id="whoami">—</div>
+      <div style="margin-top:8px"><button class="btn sec sm" onclick="doLogout()">Выйти</button></div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="warnings"></div>
+
+    <!-- ---- ДАШБОРД ---- -->
+    <section id="s-dash" class="on">
+      <h2>Дашборд</h2>
+      <p class="sub">Живая статистика обновляется в реальном времени по Server-Sent Events.</p>
+      <div class="cards">
+        <div class="card"><div class="k">Запросов/с</div><div class="v" id="m-rps">0</div></div>
+        <div class="card"><div class="k">Активных соединений</div><div class="v" id="m-conn">0</div></div>
+        <div class="card"><div class="k">Всего запросов</div><div class="v" id="m-req">0</div></div>
+        <div class="card"><div class="k">Ошибок</div><div class="v" id="m-err">0</div></div>
+        <div class="card"><div class="k">p99</div><div class="v" id="m-p99">0<small> мс</small></div></div>
+        <div class="card"><div class="k">Отдано</div><div class="v" id="m-out">0</div></div>
+        <div class="card"><div class="k">Время работы</div><div class="v" id="m-up">—</div></div>
+        <div class="card"><div class="k">Vault</div><div class="v" id="m-vault">—</div></div>
+      </div>
+
+      <div class="panel">
+        <h3>Запросы в секунду <span class="hint">последние 2 минуты</span></h3>
+        <canvas id="chart" width="900" height="170"></canvas>
+      </div>
+
+      <div class="panel">
+        <h3>Открытые порты</h3>
+        <div class="tw"><table>
+          <thead><tr><th>Слушатель</th><th>Протокол</th><th>Адрес</th><th>Состояние</th><th>Запросов</th><th>Активных</th></tr></thead>
+          <tbody id="portsBody"><tr><td colspan="6" class="empty">Нет данных</td></tr></tbody>
+        </table></div>
+      </div>
+
+      <div class="panel">
+        <h3>Коды ответов</h3>
+        <div class="grid3" id="codes"></div>
+      </div>
+    </section>
+
+    <!-- ---- СЛУШАТЕЛИ ---- -->
+    <section id="s-listeners">
+      <h2>Слушатели</h2>
+      <p class="sub">Порты открываются и закрываются на лету, без перезапуска сервиса.</p>
+      <details class="form"><summary>+ Добавить слушатель</summary><div class="body">
+        <div class="grid2">
+          <div class="field"><label>Идентификатор</label><input id="nl-id" placeholder="пусто — сгенерируется"></div>
+          <div class="field"><label>Протокол</label><select id="nl-proto">
+            <option value="http">http</option><option value="https">https (+HTTP/2)</option>
+            <option value="h2c">h2c (HTTP/2 без TLS)</option><option value="tcp">tcp</option>
+            <option value="udp">udp</option><option value="icmp">icmp</option></select></div>
+          <div class="field"><label>Адрес привязки</label><input id="nl-bind" value="0.0.0.0"></div>
+          <div class="field"><label>Порт</label><input id="nl-port" type="number" value="8080"></div>
+          <div class="field"><label>TLS-конфигурация (для https)</label><input id="nl-tls" placeholder="id из раздела TLS"></div>
+          <div class="field"><label>Ответ по умолчанию</label><input id="nl-def" placeholder="id ответа"></div>
+          <div class="field"><label>Режим TCP</label><select id="nl-tcpmode">
+            <option value="">—</option><option value="echo">echo</option><option value="fixed">fixed</option>
+            <option value="drain">drain</option><option value="reject">reject</option></select></div>
+          <div class="field"><label>Режим UDP</label><select id="nl-udpmode">
+            <option value="">—</option><option value="echo">echo</option><option value="fixed">fixed</option>
+            <option value="blackhole">blackhole</option></select></div>
+          <div class="field"><label>Фиксированный ответ</label><input id="nl-fixed"></div>
+          <div class="field"><label>Потери, %</label><input id="nl-drop" type="number" value="0"></div>
+          <div class="field"><label>Задержка, мс</label><input id="nl-delay" type="number" value="0"></div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" onclick="createListener()">Создать и открыть порт</button>
+        </div>
+        <div class="err-text" id="nl-err"></div>
+      </div></details>
+      <div class="panel"><div class="tw"><table>
+        <thead><tr><th>ID</th><th>Протокол</th><th>Адрес</th><th>Вкл.</th><th>Работает</th><th>Ответ по умолч.</th><th></th></tr></thead>
+        <tbody id="lsnBody"><tr><td colspan="7" class="empty">Загрузка…</td></tr></tbody>
+      </table></div></div>
+    </section>
+
+    <!-- ---- МАРШРУТЫ ---- -->
+    <section id="s-routes">
+      <h2>Маршруты</h2>
+      <p class="sub">Сопоставление пути запроса с описанием ответа.</p>
+      <details class="form"><summary>+ Добавить маршрут</summary><div class="body">
+        <div class="grid2">
+          <div class="field"><label>Идентификатор</label><input id="nr-id"></div>
+          <div class="field"><label>Слушатель</label><input id="nr-lsn" placeholder="пусто — все HTTP-слушатели"></div>
+          <div class="field"><label>Метод</label><input id="nr-method" placeholder="пусто — любой"></div>
+          <div class="field"><label>Путь</label><input id="nr-path" value="/"></div>
+          <div class="field"><label>Тип совпадения</label><select id="nr-match">
+            <option value="exact">exact</option><option value="prefix">prefix</option><option value="regex">regex</option></select></div>
+          <div class="field"><label>Ответ</label><input id="nr-resp" placeholder="id ответа"></div>
+          <div class="field"><label>Приоритет</label><input id="nr-prio" type="number" value="0"></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="btn" onclick="createRoute()">Создать</button></div>
+        <div class="err-text" id="nr-err"></div>
+      </div></details>
+      <div class="panel"><div class="tw"><table>
+        <thead><tr><th>ID</th><th>Слушатель</th><th>Метод</th><th>Путь</th><th>Тип</th><th>Ответ</th><th>Приор.</th><th>Вкл.</th><th></th></tr></thead>
+        <tbody id="rtBody"><tr><td colspan="9" class="empty">Загрузка…</td></tr></tbody>
+      </table></div></div>
+    </section>
+
+    <!-- ---- ОТВЕТЫ ---- -->
+    <section id="s-responses">
+      <h2>Ответы</h2>
+      <p class="sub">Код ответа, заголовки, содержимое и искусственные задержки.</p>
+      <details class="form"><summary>+ Добавить ответ</summary><div class="body">
+        <div class="grid2">
+          <div class="field"><label>Идентификатор</label><input id="nres-id"></div>
+          <div class="field"><label>Код ответа</label><input id="nres-code" type="number" value="200"></div>
+          <div class="field"><label>Content-Type</label><input id="nres-ct" placeholder="определится автоматически"></div>
+          <div class="field"><label>Режим тела</label><select id="nres-mode" onchange="onBodyMode()">
+            <option value="inline">inline — текст ниже</option>
+            <option value="file">file — путь к файлу</option>
+            <option value="vault">vault — ключ в KV</option>
+            <option value="generated">generated — заданный размер</option></select></div>
+          <div class="field"><label>Задержка, мс</label><input id="nres-delay" type="number" value="0"></div>
+          <div class="field"><label>Джиттер задержки, мс</label><input id="nres-jit" type="number" value="0"></div>
+          <div class="field" id="nres-sizewrap" style="display:none"><label>Размер тела, байт</label><input id="nres-size" type="number" value="1024"></div>
+        </div>
+        <div class="field"><label id="nres-bodylab">Тело ответа</label><textarea id="nres-body" placeholder="<html>…</html>"></textarea></div>
+        <div class="row"><button class="btn" onclick="createResponse()">Создать</button></div>
+        <div class="err-text" id="nres-err"></div>
+      </div></details>
+      <div class="panel"><div class="tw"><table>
+        <thead><tr><th>ID</th><th>Код</th><th>Content-Type</th><th>Тело</th><th>Задержка</th><th></th></tr></thead>
+        <tbody id="resBody"><tr><td colspan="6" class="empty">Загрузка…</td></tr></tbody>
+      </table></div></div>
+
+      <div class="panel">
+        <h3>Быстрая правка содержимого</h3>
+        <div class="grid2">
+          <div class="field"><label>Идентификатор ответа</label><input id="eb-id"></div>
+          <div class="field"><label>Content-Type</label><input id="eb-ct" placeholder="не менять"></div>
+        </div>
+        <div class="field"><label>Новое содержимое</label><textarea id="eb-body"></textarea></div>
+        <div class="row">
+          <button class="btn sec" onclick="loadBody()">Загрузить текущее</button>
+          <button class="btn" onclick="saveBody()">Сохранить</button>
+        </div>
+        <div class="err-text" id="eb-err"></div>
+      </div>
+    </section>
+
+    <!-- ---- TLS ---- -->
+    <section id="s-tls">
+      <h2>TLS</h2>
+      <p class="sub">Сертификаты подменяются атомарно: ротация не разрывает активные соединения.</p>
+      <details class="form"><summary>+ Добавить TLS-конфигурацию</summary><div class="body">
+        <div class="grid2">
+          <div class="field"><label>Идентификатор</label><input id="nt-id"></div>
+          <div class="field"><label>Источник</label><select id="nt-src">
+            <option value="self_signed">self_signed — самоподписанный</option>
+            <option value="vault_pki">vault_pki — выпуск через Vault PKI</option>
+            <option value="vault_kv">vault_kv — готовая пара из Vault KV</option>
+            <option value="static">static — PEM вручную</option></select></div>
+          <div class="field"><label>Common Name</label><input id="nt-cn" value="rsctl.local"></div>
+          <div class="field"><label>Alt names (через запятую)</label><input id="nt-alt"></div>
+          <div class="field"><label>IP SAN (через запятую)</label><input id="nt-ip"></div>
+          <div class="field"><label>TTL</label><input id="nt-ttl" placeholder="72h"></div>
+          <div class="field"><label>Путь в Vault KV</label><input id="nt-kv" placeholder="rsctl/tls/web"></div>
+          <div class="field"><label>Мин. версия TLS</label><select id="nt-min">
+            <option value="">1.2 (по умолчанию)</option><option value="1.2">1.2</option><option value="1.3">1.3</option></select></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button class="btn" onclick="createTLS()">Создать</button></div>
+        <div class="err-text" id="nt-err"></div>
+      </div></details>
+      <div class="panel"><div class="tw"><table>
+        <thead><tr><th>ID</th><th>Источник</th><th>CN</th><th>Сертификат</th><th>Действителен до</th><th>Осталось</th><th>Ротаций</th><th></th></tr></thead>
+        <tbody id="tlsBody"><tr><td colspan="8" class="empty">Загрузка…</td></tr></tbody>
+      </table></div></div>
+    </section>
+
+    <!-- ---- VAULT ---- -->
+    <section id="s-vault">
+      <h2>Vault</h2>
+      <p class="sub">Значения секретов в панели не отображаются — только пути, версии и сроки.</p>
+      <div class="cards">
+        <div class="card"><div class="k">Состояние</div><div class="v" id="v-state">—</div></div>
+        <div class="card"><div class="k">Метод входа</div><div class="v" id="v-auth" style="font-size:17px">—</div></div>
+        <div class="card"><div class="k">TTL токена</div><div class="v" id="v-ttl">—</div></div>
+        <div class="card"><div class="k">Продлений</div><div class="v" id="v-renew">0</div></div>
+        <div class="card"><div class="k">Входов</div><div class="v" id="v-reauth">0</div></div>
+        <div class="card"><div class="k">Чтений KV</div><div class="v" id="v-refresh">0</div></div>
+      </div>
+      <div class="panel">
+        <h3>Управление</h3>
+        <div class="row">
+          <button class="btn sec" onclick="vaultAct('refresh')">Перечитать секреты</button>
+          <button class="btn sec" onclick="vaultAct('reauth')">Войти заново</button>
+        </div>
+        <div class="note" id="v-addr">—</div>
+        <div class="note" id="v-lasterr"></div>
+      </div>
+      <div class="panel">
+        <h3>Секреты KV <span class="hint">только метаданные</span></h3>
+        <div class="tw"><table>
+          <thead><tr><th>Путь</th><th>Версия</th><th>Поля</th><th>Прочитано</th><th>Ошибка</th></tr></thead>
+          <tbody id="vkvBody"><tr><td colspan="5" class="empty">Нет данных</td></tr></tbody>
+        </table></div>
+      </div>
+      <div class="panel">
+        <h3>Аренды сертификатов</h3>
+        <div class="tw"><table>
+          <thead><tr><th>Объект</th><th>Серийный номер</th><th>Выдан</th><th>Истекает</th><th>Осталось</th><th>Ротаций</th></tr></thead>
+          <tbody id="vlsBody"><tr><td colspan="6" class="empty">Нет данных</td></tr></tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- ---- ЗДОРОВЬЕ ---- -->
+    <section id="s-health">
+      <h2>Здоровье</h2>
+      <p class="sub">Управляемая имитация отказа и деградации для проверки реакции балансировщика.</p>
+      <div class="panel">
+        <h3>Готовность <span class="hint">влияет на /readyz</span></h3>
+        <div class="row">
+          <span>Текущее состояние:</span> <span id="h-ready" class="chip">—</span>
+          <button class="btn sec sm" onclick="setReady(true)">Поднять</button>
+          <button class="btn danger sm" onclick="setReady(false)">Уронить</button>
+        </div>
+        <div class="note">При «уронить» эндпоинт <span class="mono">/readyz</span> начинает отвечать 503,
+        а обычный трафик продолжает обслуживаться — так балансировщик выводит бэкенд из ротации штатным образом.</div>
+      </div>
+      <div class="panel">
+        <h3>Деградация</h3>
+        <div class="grid3">
+          <div class="field"><label>Доп. задержка, мс</label><input id="h-lat" type="number" value="0"></div>
+          <div class="field"><label>Доля ошибок (0..1)</label><input id="h-rate" type="number" step="0.01" value="0"></div>
+          <div class="field"><label>Код ошибки</label><input id="h-code" type="number" value="503"></div>
+        </div>
+        <div class="row"><button class="btn" onclick="setDegrade()">Применить</button>
+          <button class="btn sec" onclick="clearDegrade()">Сбросить</button></div>
+        <div class="err-text" id="h-err"></div>
+      </div>
+      <div class="panel">
+        <h3>Обслуживание</h3>
+        <div class="row">
+          <button class="btn sec" onclick="resetStats()">Обнулить счётчики</button>
+          <button class="btn sec" onclick="saveConfig()">Сохранить конфигурацию</button>
+        </div>
+        <div class="note">Сохранение записывает текущее состояние в файл конфигурации. Секреты в файл не попадают.</div>
+      </div>
+    </section>
+
+    <!-- ---- ЗАПРОСЫ ---- -->
+    <section id="s-requests">
+      <h2>Последние запросы</h2>
+      <p class="sub">Выборка последних обращений. Под нагрузкой записи прореживаются, счётчики при этом точны.</p>
+      <div class="panel">
+        <div class="spread"><span></span><button class="btn sec sm" onclick="loadRequests()">Обновить</button></div>
+        <div class="tw"><table>
+          <thead><tr><th>Время</th><th>Слушатель</th><th>Протокол</th><th>Источник</th><th>Метод</th><th>Путь</th><th>Код</th><th>мс</th><th>Прим.</th></tr></thead>
+          <tbody id="reqBody"><tr><td colspan="9" class="empty">Нет данных</td></tr></tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <!-- ---- СЕРВЕРЫ ---- -->
+    <section id="s-servers">
+      <h2>Другие серверы</h2>
+      <p class="sub">Управление несколькими экземплярами RSctl из одной панели.</p>
+      <div class="warnbar">
+        Раздел является заделом на следующую версию. Схема API
+        (<span class="mono">/api/v1/servers</span>) и структура панели уже заложены,
+        реализация контроллера и агентов запланирована отдельным этапом.
+        Сейчас эндпоинт отвечает кодом 501.
+      </div>
+      <div class="panel">
+        <h3>Планируемая модель</h3>
+        <p style="margin:0;color:var(--muted);font-size:13px">
+          Один экземпляр выступает контроллером и хранит реестр остальных.
+          Агенты регистрируются у контроллера и управляются через собственный API,
+          аутентификация — тем же AppRole из Vault. Панель получит переключатель
+          контекста «управляю сервером X», после чего все разделы будут работать
+          с выбранным сервером без изменения их интерфейса.
+        </p>
+      </div>
+    </section>
+
+    <!-- ---- АУДИТ ---- -->
+    <section id="s-audit">
+      <h2>Аудит</h2>
+      <p class="sub">Журнал управляющих действий. Значения секретов в него не записываются.</p>
+      <div class="panel">
+        <div class="spread"><span></span><button class="btn sec sm" onclick="loadAudit()">Обновить</button></div>
+        <div class="tw"><table>
+          <thead><tr><th>Время</th><th>Кто</th><th>Источник</th><th>Действие</th><th>Объект</th><th>Итог</th><th>Детали</th></tr></thead>
+          <tbody id="audBody"><tr><td colspan="7" class="empty">Нет данных</td></tr></tbody>
+        </table></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const API = "/api/v1";
+let CSRF = "";
+let SSE = null;
+let HISTORY = [];
+
+/* ---------- Утилиты ---------- */
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function toast(msg, kind){
+  const d = document.createElement("div");
+  d.className = "toast" + (kind ? " " + kind : "");
+  d.textContent = msg;
+  $("toast").appendChild(d);
+  setTimeout(() => d.remove(), 5000);
+}
+
+function fmtNum(n){
+  n = Number(n || 0);
+  if (n >= 1e9) return (n/1e9).toFixed(1) + "G";
+  if (n >= 1e6) return (n/1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n/1e3).toFixed(1) + "k";
+  return String(n);
+}
+function fmtBytes(n){
+  n = Number(n || 0);
+  const u = ["Б","КиБ","МиБ","ГиБ","ТиБ"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1){ n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + " " + u[i];
+}
+function fmtDur(sec){
+  sec = Math.max(0, Math.floor(Number(sec || 0)));
+  const d = Math.floor(sec/86400), h = Math.floor(sec%86400/3600),
+        m = Math.floor(sec%3600/60), s = sec%60;
+  if (d) return d + "д " + h + "ч";
+  if (h) return h + "ч " + m + "м";
+  if (m) return m + "м " + s + "с";
+  return s + "с";
+}
+function fmtTime(t){
+  if (!t) return "—";
+  const d = new Date(t);
+  return isNaN(d) ? "—" : d.toLocaleString("ru-RU");
+}
+
+/* ---------- Обращения к API ---------- */
+async function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({"Content-Type":"application/json"}, opts.headers || {});
+  if (CSRF) opts.headers["X-CSRF-Token"] = CSRF;
+  const res = await fetch(API + path, opts);
+  if (res.status === 401){ showLogin(); throw new Error("требуется вход"); }
+  const txt = await res.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch(e){ data = txt; }
+  if (!res.ok){
+    const msg = (data && data.error) ? data.error : ("HTTP " + res.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* ---------- Вход и выход ---------- */
+async function doLogin(ev){
+  ev.preventDefault();
+  $("loginErr").textContent = "";
+  try{
+    const r = await api("/auth/login", {
+      method:"POST",
+      body: JSON.stringify({username: $("u").value, password: $("p").value})
+    });
+    CSRF = r.csrf_token || "";
+    $("whoami").textContent = "Вы вошли как " + (r.username || "—");
+    showApp();
+  }catch(e){
+    $("loginErr").textContent = e.message;
+  }
+}
+
+async function doLogout(){
+  try{ await api("/auth/logout", {method:"POST"}); }catch(e){}
+  CSRF = "";
+  if (SSE){ SSE.close(); SSE = null; }
+  showLogin();
+}
+
+function showLogin(){
+  $("app").classList.remove("on");
+  $("login").classList.add("on");
+  if (SSE){ SSE.close(); SSE = null; }
+}
+
+function showApp(){
+  $("login").classList.remove("on");
+  $("app").classList.add("on");
+  startStream();
+  loadAll();
+  loadVersion();
+}
+
+/* ---------- Навигация ---------- */
+document.querySelectorAll("nav button").forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll("nav button").forEach(x => x.classList.remove("on"));
+    document.querySelectorAll("section").forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    $("s-" + b.dataset.t).classList.add("on");
+    if (b.dataset.t === "requests") loadRequests();
+    if (b.dataset.t === "audit") loadAudit();
+  };
+});
+
+/* ---------- Живой поток ---------- */
+function startStream(){
+  if (SSE) SSE.close();
+  SSE = new EventSource(API + "/stats/stream?interval_ms=1000");
+  SSE.onmessage = ev => {
+    let p;
+    try{ p = JSON.parse(ev.data); }catch(e){ return; }
+    renderStats(p.stats);
+    renderVault(p.vault);
+    if (p.history){ HISTORY = p.history; drawChart(); }
+  };
+  SSE.onerror = () => { /* браузер переподключится сам */ };
+}
+
+function renderStats(s){
+  if (!s) return;
+  const g = s.global || {};
+  $("m-rps").textContent = fmtNum(s.rps);
+  $("m-conn").textContent = fmtNum(g.active_conns);
+  $("m-req").textContent = fmtNum(g.requests);
+  $("m-err").textContent = fmtNum(g.errors);
+  $("m-p99").innerHTML = ((g.latency && g.latency.p99_ms) || 0).toFixed(1) + "<small> мс</small>";
+  $("m-out").textContent = fmtBytes(g.bytes_out);
+  $("m-up").textContent = fmtDur(s.uptime_seconds);
+  const vs = s.vault_state || "—";
+  const vcls = vs === "ok" ? "ok" : (vs === "disabled" ? "" : (vs === "degraded" ? "warn" : "err"));
+  $("m-vault").innerHTML = '<span class="chip ' + vcls + '" style="font-size:13px">' + esc(vs) + "</span>";
+
+  // Открытые порты
+  const ports = s.open_ports || [];
+  $("portsBody").innerHTML = ports.length ? ports.map(p =>
+    "<tr><td class='mono'>" + esc(p.listener_id) + "</td><td>" + esc(p.proto) + "</td>" +
+    "<td class='mono'>" + esc(p.address) + "</td><td>" +
+    (p.running ? "<span class='chip ok'>работает</span>"
+               : (p.enabled ? "<span class='chip err'>ошибка</span>" : "<span class='chip off'>выключен</span>")) +
+    "</td><td>" + fmtNum(p.requests) + "</td><td>" + fmtNum(p.active_conns) + "</td></tr>"
+  ).join("") : "<tr><td colspan='6' class='empty'>Слушатели не настроены</td></tr>";
+
+  // Коды ответов
+  const codes = [["1xx",g.status_1xx],["2xx",g.status_2xx],["3xx",g.status_3xx],
+                 ["4xx",g.status_4xx],["5xx",g.status_5xx]];
+  $("codes").innerHTML = codes.map(([k,v]) =>
+    "<div class='card'><div class='k'>" + k + "</div><div class='v'>" + fmtNum(v) + "</div></div>").join("");
+
+  // Состояние готовности
+  const h = s.health || {};
+  $("h-ready").className = "chip " + (h.ready ? "ok" : "err");
+  $("h-ready").textContent = h.ready ? "готов" : "не готов";
+}
+
+function renderVault(v){
+  if (!v) return;
+  const st = v.state || "—";
+  const cls = st === "ok" ? "ok" : (st === "disabled" ? "" : (st === "degraded" ? "warn" : "err"));
+  $("v-state").innerHTML = '<span class="chip ' + cls + '" style="font-size:14px">' + esc(st) + "</span>";
+  $("v-auth").textContent = v.auth_method || "—";
+  $("v-ttl").textContent = v.token_ttl_seconds ? fmtDur(v.token_ttl_seconds) : "—";
+  $("v-renew").textContent = fmtNum(v.renew_count);
+  $("v-reauth").textContent = fmtNum(v.reauth_count);
+  $("v-refresh").textContent = fmtNum(v.refresh_count);
+  $("v-addr").textContent = "Адрес: " + (v.address || "не задан") +
+    (v.namespace ? "  ·  namespace: " + v.namespace : "") +
+    (v.using_fallback ? "  ·  действуют резервные значения" : "");
+  $("v-lasterr").innerHTML = v.last_error
+    ? "<span style='color:var(--err)'>Последняя ошибка: " + esc(v.last_error) + "</span>" : "";
+
+  const kv = v.kv || [];
+  $("vkvBody").innerHTML = kv.length ? kv.map(k =>
+    "<tr><td class='mono'>" + esc(k.path) + "</td><td>" + (k.version || "—") + "</td>" +
+    "<td class='mono'>" + esc((k.keys || []).join(", ")) + "</td><td>" + fmtTime(k.fetched_at) + "</td>" +
+    "<td>" + (k.error ? "<span class='chip err'>" + esc(k.error) + "</span>" : "—") + "</td></tr>"
+  ).join("") : "<tr><td colspan='5' class='empty'>Секреты не читались</td></tr>";
+
+  const ls = v.leases || [];
+  $("vlsBody").innerHTML = ls.length ? ls.map(l =>
+    "<tr><td class='mono'>" + esc(l.ref) + "</td><td class='mono'>" + esc(l.serial || "—") + "</td>" +
+    "<td>" + fmtTime(l.issued_at) + "</td><td>" + fmtTime(l.expires_at) + "</td>" +
+    "<td>" + (l.ttl_seconds ? fmtDur(l.ttl_seconds) : "—") + "</td><td>" + (l.rotations || 0) + "</td></tr>"
+  ).join("") : "<tr><td colspan='6' class='empty'>Сертификаты не выпускались</td></tr>";
+}
+
+/* ---------- График ---------- */
+function drawChart(){
+  const c = $("chart");
+  if (!c) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = 170;
+  c.width = w * dpr; c.height = h * dpr;
+  const x = c.getContext("2d");
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  x.clearRect(0, 0, w, h);
+
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue("--line").trim();
+  const acc  = css.getPropertyValue("--accent").trim();
+  const mut  = css.getPropertyValue("--muted").trim();
+
+  const data = (HISTORY || []).map(p => Number(p.requests || 0));
+  const max = Math.max(1, ...data);
+
+  // Сетка
+  x.strokeStyle = line; x.lineWidth = 1;
+  x.fillStyle = mut; x.font = "11px system-ui";
+  for (let i = 0; i <= 4; i++){
+    const y = 12 + (h - 34) * i / 4;
+    x.beginPath(); x.moveTo(38, y); x.lineTo(w - 6, y); x.stroke();
+    x.fillText(fmtNum(Math.round(max * (1 - i/4))), 4, y + 3);
+  }
+  if (!data.length){
+    x.fillText("нет данных", w/2 - 30, h/2);
+    return;
+  }
+
+  const px = i => 38 + (w - 44) * (data.length === 1 ? 0.5 : i / (data.length - 1));
+  const py = v => 12 + (h - 34) * (1 - v / max);
+
+  // Заливка
+  x.beginPath();
+  x.moveTo(px(0), h - 22);
+  data.forEach((v, i) => x.lineTo(px(i), py(v)));
+  x.lineTo(px(data.length - 1), h - 22);
+  x.closePath();
+  x.fillStyle = acc + "26";
+  x.fill();
+
+  // Линия
+  x.beginPath();
+  data.forEach((v, i) => i ? x.lineTo(px(i), py(v)) : x.moveTo(px(i), py(v)));
+  x.strokeStyle = acc; x.lineWidth = 2; x.stroke();
+
+  x.fillStyle = mut;
+  x.fillText("-" + data.length + " с", 38, h - 6);
+  x.fillText("сейчас", w - 48, h - 6);
+}
+window.addEventListener("resize", drawChart);
+
+/* ---------- Загрузка справочников ---------- */
+async function loadVersion(){
+  try{
+    const v = await api("/version");
+    $("verLine").textContent = "версия " + v.version;
+    const wr = v.warnings || [];
+    $("warnings").innerHTML = wr.length
+      ? "<div class='warnbar'><b>Предупреждения конфигурации:</b><br>" +
+        wr.map(esc).join("<br>") + "</div>" : "";
+  }catch(e){}
+}
+
+async function loadAll(){
+  loadListeners(); loadRoutes(); loadResponses(); loadTLS(); loadHealth();
+}
+
+async function loadListeners(){
+  try{
+    const ls = await api("/listeners");
+    $("lsnBody").innerHTML = ls.length ? ls.map(l =>
+      "<tr><td class='mono'>" + esc(l.id) + "</td><td>" + esc(l.proto) + "</td>" +
+      "<td class='mono'>" + esc(l.address) + "</td>" +
+      "<td>" + (l.enabled ? "<span class='chip ok'>да</span>" : "<span class='chip off'>нет</span>") + "</td>" +
+      "<td>" + (l.running ? "<span class='chip ok'>да</span>" : "<span class='chip off'>нет</span>") + "</td>" +
+      "<td class='mono'>" + esc(l.default_response_ref || "—") + "</td>" +
+      "<td class='row'>" +
+        "<button class='btn sec sm' onclick=\"toggleListener('" + esc(l.id) + "'," + (!l.enabled) + ")\">" +
+          (l.enabled ? "Закрыть" : "Открыть") + "</button>" +
+        "<button class='btn danger sm' onclick=\"delListener('" + esc(l.id) + "')\">Удалить</button>" +
+      "</td></tr>"
+    ).join("") : "<tr><td colspan='7' class='empty'>Слушатели не настроены</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function loadRoutes(){
+  try{
+    const rs = await api("/routes");
+    $("rtBody").innerHTML = rs.length ? rs.map(r =>
+      "<tr><td class='mono'>" + esc(r.id) + "</td><td class='mono'>" + esc(r.listener_id || "все") + "</td>" +
+      "<td>" + esc(r.method || "любой") + "</td><td class='mono'>" + esc(r.path) + "</td>" +
+      "<td>" + esc(r.match_type) + "</td><td class='mono'>" + esc(r.response_ref) + "</td>" +
+      "<td>" + (r.priority || 0) + "</td>" +
+      "<td>" + (r.enabled ? "<span class='chip ok'>да</span>" : "<span class='chip off'>нет</span>") + "</td>" +
+      "<td class='row'>" +
+        "<button class='btn sec sm' onclick=\"toggleRoute('" + esc(r.id) + "'," + (!r.enabled) + ")\">" +
+          (r.enabled ? "Выкл" : "Вкл") + "</button>" +
+        "<button class='btn danger sm' onclick=\"delRoute('" + esc(r.id) + "')\">Удалить</button>" +
+      "</td></tr>"
+    ).join("") : "<tr><td colspan='9' class='empty'>Маршруты не настроены</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function loadResponses(){
+  try{
+    const rs = await api("/responses");
+    $("resBody").innerHTML = rs.length ? rs.map(r => {
+      const b = r.body || {};
+      let desc = b.mode || "inline";
+      if (b.mode === "generated") desc += " (" + fmtBytes(b.size_bytes) + ")";
+      else if (b.value) desc += ": " + (b.value.length > 40 ? b.value.slice(0,40) + "…" : b.value);
+      return "<tr><td class='mono'>" + esc(r.id) + "</td><td>" + r.status_code + "</td>" +
+        "<td class='mono'>" + esc(r.content_type || "auto") + "</td>" +
+        "<td class='mono'>" + esc(desc) + "</td>" +
+        "<td>" + (r.delay_ms || 0) + (r.delay_jitter_ms ? " ±" + r.delay_jitter_ms : "") + " мс</td>" +
+        "<td class='row'>" +
+          "<button class='btn sec sm' onclick=\"pickBody('" + esc(r.id) + "')\">Правка</button>" +
+          "<button class='btn danger sm' onclick=\"delResponse('" + esc(r.id) + "')\">Удалить</button>" +
+        "</td></tr>";
+    }).join("") : "<tr><td colspan='6' class='empty'>Ответы не настроены</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function loadTLS(){
+  try{
+    const ts = await api("/tls");
+    $("tlsBody").innerHTML = ts.length ? ts.map(t =>
+      "<tr><td class='mono'>" + esc(t.id) + "</td><td>" + esc(t.source) + "</td>" +
+      "<td class='mono'>" + esc(t.common_name || "—") + "</td>" +
+      "<td>" + (t.has_cert ? "<span class='chip ok'>" + esc(t.cert_source || "есть") + "</span>"
+                           : "<span class='chip err'>нет</span>") + "</td>" +
+      "<td>" + fmtTime(t.not_after) + "</td>" +
+      "<td>" + (t.ttl_seconds ? fmtDur(t.ttl_seconds) : "—") + "</td>" +
+      "<td>" + (t.rotations || 0) + "</td>" +
+      "<td class='row'>" +
+        "<button class='btn sec sm' onclick=\"rotateTLS('" + esc(t.id) + "')\">Перевыпустить</button>" +
+        "<button class='btn danger sm' onclick=\"delTLS('" + esc(t.id) + "')\">Удалить</button>" +
+      "</td></tr>" + (t.last_error
+        ? "<tr><td colspan='8' style='color:var(--warn);font-size:12.5px'>⚠ " + esc(t.last_error) + "</td></tr>" : "")
+    ).join("") : "<tr><td colspan='8' class='empty'>TLS-конфигурации не заданы</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function loadHealth(){
+  try{
+    const h = await api("/health");
+    $("h-lat").value = h.extra_latency_ms || 0;
+    $("h-rate").value = h.error_rate || 0;
+    $("h-code").value = h.error_status || 503;
+  }catch(e){}
+}
+
+async function loadRequests(){
+  try{
+    const rs = await api("/stats/requests?limit=150");
+    $("reqBody").innerHTML = rs.length ? rs.map(r =>
+      "<tr><td>" + fmtTime(r.time) + "</td><td class='mono'>" + esc(r.listener_id) + "</td>" +
+      "<td>" + esc(r.proto) + "</td><td class='mono'>" + esc(r.remote) + "</td>" +
+      "<td>" + esc(r.method || "—") + "</td><td class='mono'>" + esc(r.path || "—") + "</td>" +
+      "<td>" + (r.status || "—") + "</td><td>" + (r.duration_ms || 0).toFixed(2) + "</td>" +
+      "<td>" + esc(r.note || "") + "</td></tr>"
+    ).join("") : "<tr><td colspan='9' class='empty'>Запросов пока не было</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function loadAudit(){
+  try{
+    const rs = await api("/audit?limit=200");
+    $("audBody").innerHTML = rs.length ? rs.map(a =>
+      "<tr><td>" + fmtTime(a.time) + "</td><td>" + esc(a.actor) + "</td>" +
+      "<td class='mono'>" + esc(a.remote || "—") + "</td><td class='mono'>" + esc(a.action) + "</td>" +
+      "<td class='mono'>" + esc(a.target || "—") + "</td>" +
+      "<td>" + (a.result === "ok" ? "<span class='chip ok'>ok</span>"
+                                  : "<span class='chip err'>" + esc(a.result) + "</span>") + "</td>" +
+      "<td>" + esc(a.detail || "") + "</td></tr>"
+    ).join("") : "<tr><td colspan='7' class='empty'>Записей нет</td></tr>";
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Действия: слушатели ---------- */
+function num(id){ const v = parseInt($(id).value, 10); return isNaN(v) ? 0 : v; }
+function val(id){ return $(id).value.trim(); }
+
+async function createListener(){
+  $("nl-err").textContent = "";
+  const body = {
+    id: val("nl-id"), proto: val("nl-proto"), bind_addr: val("nl-bind"),
+    port: num("nl-port"), enabled: true,
+    tls_ref: val("nl-tls"), default_response_ref: val("nl-def"),
+    fixed_reply: val("nl-fixed"), drop_percent: num("nl-drop"), delay_ms: num("nl-delay")
+  };
+  if (val("nl-tcpmode")) body.tcp_mode = val("nl-tcpmode");
+  if (val("nl-udpmode")) body.udp_mode = val("nl-udpmode");
+  Object.keys(body).forEach(k => { if (body[k] === "") delete body[k]; });
+  try{
+    await api("/listeners", {method:"POST", body: JSON.stringify(body)});
+    toast("Слушатель создан, порт открыт", "ok");
+    loadListeners();
+  }catch(e){ $("nl-err").textContent = e.message; }
+}
+
+async function toggleListener(id, enable){
+  try{
+    await api("/listeners/" + encodeURIComponent(id) + (enable ? "/enable" : "/disable"), {method:"POST"});
+    toast(enable ? "Порт открыт" : "Порт закрыт", "ok");
+    loadListeners();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function delListener(id){
+  if (!confirm("Удалить слушатель " + id + " и закрыть его порт?")) return;
+  try{
+    await api("/listeners/" + encodeURIComponent(id), {method:"DELETE"});
+    toast("Слушатель удалён", "ok"); loadListeners();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Действия: маршруты ---------- */
+async function createRoute(){
+  $("nr-err").textContent = "";
+  const body = {
+    id: val("nr-id"), listener_id: val("nr-lsn"), method: val("nr-method").toUpperCase(),
+    path: val("nr-path"), match_type: val("nr-match"),
+    response_ref: val("nr-resp"), priority: num("nr-prio"), enabled: true
+  };
+  Object.keys(body).forEach(k => { if (body[k] === "") delete body[k]; });
+  try{
+    await api("/routes", {method:"POST", body: JSON.stringify(body)});
+    toast("Маршрут создан", "ok"); loadRoutes();
+  }catch(e){ $("nr-err").textContent = e.message; }
+}
+
+async function toggleRoute(id, en){
+  try{
+    await api("/routes/" + encodeURIComponent(id), {method:"PATCH", body: JSON.stringify({enabled: en})});
+    loadRoutes();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function delRoute(id){
+  if (!confirm("Удалить маршрут " + id + "?")) return;
+  try{
+    await api("/routes/" + encodeURIComponent(id), {method:"DELETE"});
+    toast("Маршрут удалён", "ok"); loadRoutes();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Действия: ответы ---------- */
+function onBodyMode(){
+  const m = val("nres-mode");
+  $("nres-sizewrap").style.display = (m === "generated") ? "" : "none";
+  $("nres-bodylab").textContent =
+    m === "file" ? "Путь к файлу" :
+    m === "vault" ? "Ключ в Vault KV" :
+    m === "generated" ? "(не используется)" : "Тело ответа";
+  $("nres-body").disabled = (m === "generated");
+}
+
+async function createResponse(){
+  $("nres-err").textContent = "";
+  const mode = val("nres-mode");
+  const body = {
+    id: val("nres-id"), status_code: num("nres-code"), content_type: val("nres-ct"),
+    delay_ms: num("nres-delay"), delay_jitter_ms: num("nres-jit"),
+    body: {mode: mode}
+  };
+  if (mode === "generated") body.body.size_bytes = num("nres-size");
+  else body.body.value = $("nres-body").value;
+  if (!body.id) delete body.id;
+  if (!body.content_type) delete body.content_type;
+  try{
+    await api("/responses", {method:"POST", body: JSON.stringify(body)});
+    toast("Ответ создан", "ok"); loadResponses();
+  }catch(e){ $("nres-err").textContent = e.message; }
+}
+
+async function delResponse(id){
+  if (!confirm("Удалить ответ " + id + "?")) return;
+  try{
+    await api("/responses/" + encodeURIComponent(id), {method:"DELETE"});
+    toast("Ответ удалён", "ok"); loadResponses();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+function pickBody(id){ $("eb-id").value = id; loadBody(); }
+
+async function loadBody(){
+  $("eb-err").textContent = "";
+  const id = val("eb-id");
+  if (!id){ $("eb-err").textContent = "Укажите идентификатор ответа"; return; }
+  try{
+    const r = await api("/responses/" + encodeURIComponent(id));
+    $("eb-body").value = (r.body && r.body.value) || "";
+    $("eb-ct").value = r.content_type || "";
+    toast("Содержимое загружено", "ok");
+  }catch(e){ $("eb-err").textContent = e.message; }
+}
+
+async function saveBody(){
+  $("eb-err").textContent = "";
+  const id = val("eb-id");
+  if (!id){ $("eb-err").textContent = "Укажите идентификатор ответа"; return; }
+  try{
+    await api("/responses/" + encodeURIComponent(id) + "/body", {
+      method:"PUT",
+      body: JSON.stringify({body:{mode:"inline", value: $("eb-body").value}, content_type: val("eb-ct")})
+    });
+    toast("Содержимое обновлено — изменения уже применены", "ok");
+    loadResponses();
+  }catch(e){ $("eb-err").textContent = e.message; }
+}
+
+/* ---------- Действия: TLS ---------- */
+async function createTLS(){
+  $("nt-err").textContent = "";
+  const split = s => s ? s.split(",").map(x => x.trim()).filter(Boolean) : undefined;
+  const body = {
+    id: val("nt-id"), source: val("nt-src"), common_name: val("nt-cn"),
+    alt_names: split(val("nt-alt")), ip_sans: split(val("nt-ip")),
+    ttl: val("nt-ttl"), vault_kv_path: val("nt-kv"), min_version: val("nt-min")
+  };
+  Object.keys(body).forEach(k => { if (body[k] === "" || body[k] === undefined) delete body[k]; });
+  try{
+    await api("/tls", {method:"POST", body: JSON.stringify(body)});
+    toast("TLS-конфигурация создана", "ok"); loadTLS();
+  }catch(e){ $("nt-err").textContent = e.message; }
+}
+
+async function rotateTLS(id){
+  try{
+    await api("/tls/" + encodeURIComponent(id) + "/rotate", {method:"POST"});
+    toast("Сертификат перевыпущен без разрыва соединений", "ok"); loadTLS();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function delTLS(id){
+  if (!confirm("Удалить TLS-конфигурацию " + id + "?")) return;
+  try{
+    await api("/tls/" + encodeURIComponent(id), {method:"DELETE"});
+    toast("Удалено", "ok"); loadTLS();
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Действия: Vault ---------- */
+async function vaultAct(what){
+  try{
+    await api("/vault/" + what, {method:"POST"});
+    toast(what === "refresh" ? "Запрошено перечитывание секретов" : "Запрошен повторный вход", "ok");
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Действия: здоровье ---------- */
+async function setReady(v){
+  try{
+    await api("/health/ready", {method:"POST", body: JSON.stringify({ready: v})});
+    toast(v ? "Бэкенд помечен готовым" : "Бэкенд помечен неготовым (/readyz → 503)", "ok");
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function setDegrade(){
+  $("h-err").textContent = "";
+  try{
+    await api("/health/degrade", {method:"POST", body: JSON.stringify({
+      extra_latency_ms: num("h-lat"),
+      error_rate: parseFloat($("h-rate").value) || 0,
+      error_status: num("h-code")
+    })});
+    toast("Параметры деградации применены", "ok");
+  }catch(e){ $("h-err").textContent = e.message; }
+}
+
+async function clearDegrade(){
+  $("h-lat").value = 0; $("h-rate").value = 0; $("h-code").value = 503;
+  await setDegrade();
+}
+
+async function resetStats(){
+  if (!confirm("Обнулить все счётчики и историю?")) return;
+  try{
+    await api("/stats/reset", {method:"POST"});
+    HISTORY = []; drawChart();
+    toast("Счётчики обнулены", "ok");
+  }catch(e){ toast(e.message, "err"); }
+}
+
+async function saveConfig(){
+  try{
+    const r = await api("/config/save", {method:"POST"});
+    toast("Конфигурация сохранена: " + r.path, "ok");
+  }catch(e){ toast(e.message, "err"); }
+}
+
+/* ---------- Старт ---------- */
+(async function init(){
+  try{
+    const s = await fetch(API + "/auth/session").then(r => r.json());
+    if (s && s.authenticated){
+      CSRF = s.csrf_token || "";
+      $("whoami").textContent = "Вы вошли как " + (s.username || "—");
+      showApp();
+      return;
+    }
+  }catch(e){}
+  showLogin();
+})();
+</script>
+</body>
+</html>
