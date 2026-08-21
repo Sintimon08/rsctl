@@ -1,0 +1,190 @@
+<title>RSctl API</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{
+  --bg:#f5f7f9; --surface:#ffffff; --surface-2:#eef2f5;
+  --ink:#161b21; --muted:#5c6772; --faint:#8a95a1;
+  --border:#e0e6eb; --border-strong:#cdd6dd;
+  --accent:#4a56c9; --accent-soft:#4a56c918;
+  --get:#2f7d55; --post:#1c6fb0; --put:#9a6a12; --delete:#b23b3b;
+  --pass:#2f8f5b; --fail:#c53c30; --warn:#9a6a12;
+  --code-bg:#0f1720; --code-ink:#d6e2ee; --code-faint:#7d8ea0;
+  --shadow:0 1px 2px rgba(20,30,40,.05),0 6px 20px rgba(20,30,40,.05);
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,"Menlo","Cascadia Code","Roboto Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0d1116;--surface:#151b22;--surface-2:#1b232b;--ink:#e7eef4;--muted:#9aa7b3;--faint:#6d7a86;
+  --border:#232d36;--border-strong:#31404b;--accent:#8b93ef;--accent-soft:#8b93ef1f;
+  --get:#57b784;--post:#5aa6e0;--put:#d0a24e;--delete:#e07a72;--pass:#57b784;--fail:#e07a72;--warn:#d0a24e;
+  --code-bg:#0a1119;--code-ink:#d6e2ee;--code-faint:#6f8091;--shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+}}
+:root[data-theme="dark"]{
+  --bg:#0d1116;--surface:#151b22;--surface-2:#1b232b;--ink:#e7eef4;--muted:#9aa7b3;--faint:#6d7a86;
+  --border:#232d36;--border-strong:#31404b;--accent:#8b93ef;--accent-soft:#8b93ef1f;
+  --get:#57b784;--post:#5aa6e0;--put:#d0a24e;--delete:#e07a72;--pass:#57b784;--fail:#e07a72;--warn:#d0a24e;
+  --code-bg:#0a1119;--code-ink:#d6e2ee;--code-faint:#6f8091;--shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16px;line-height:1.6;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+.layout{display:grid;grid-template-columns:1fr;gap:0}
+@media(min-width:980px){.layout{grid-template-columns:232px minmax(0,1fr);gap:48px}}
+header.hero{border-bottom:1px solid var(--border);background:radial-gradient(120% 140% at 88% -20%,var(--accent-soft),transparent 60%)}
+.hero .wrap{padding-top:52px;padding-bottom:40px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);margin:0 0 14px}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.06;letter-spacing:-.02em;margin:0 0 16px;text-wrap:balance;font-weight:680}
+.lede{font-size:19px;color:var(--muted);max-width:64ch;margin:0}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+.pill{font-family:var(--mono);font-size:12.5px;padding:5px 11px;border:1px solid var(--border-strong);border-radius:999px;background:var(--surface);color:var(--muted)}
+.pill b{color:var(--ink);font-weight:600}
+nav.toc{position:sticky;top:0;align-self:start;padding:32px 0;display:none}
+@media(min-width:980px){nav.toc{display:block}}
+nav.toc ol{list-style:none;margin:0;padding:0;counter-reset:s}
+nav.toc a{counter-increment:s;display:flex;gap:10px;text-decoration:none;color:var(--muted);font-size:14px;padding:6px 0 6px 14px;border-left:2px solid transparent;margin-left:-2px}
+nav.toc a::before{content:counter(s,decimal-leading-zero);font-family:var(--mono);font-size:11px;color:var(--faint);padding-top:2px}
+nav.toc a:hover{color:var(--ink);border-left-color:var(--accent)}
+main{padding:8px 0 90px;min-width:0}
+section{padding-top:44px;scroll-margin-top:20px}
+h2{font-size:25px;letter-spacing:-.01em;margin:0 0 6px;font-weight:660;text-wrap:balance}
+h2 .n{font-family:var(--mono);font-size:14px;color:var(--accent);margin-right:12px;font-weight:500}
+.common{display:inline-block;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);border:1px solid var(--accent);border-radius:4px;padding:1px 6px;margin-left:10px;vertical-align:middle}
+.sub{color:var(--muted);margin:0 0 22px;max-width:70ch}
+h3{font-size:16px;margin:26px 0 10px;letter-spacing:-.005em}
+p{max-width:72ch}a{color:var(--accent)}
+.ep{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px;border:1px solid var(--border);border-radius:9px;background:var(--surface);margin:8px 0;box-shadow:var(--shadow)}
+.verb{font-family:var(--mono);font-size:11.5px;font-weight:700;letter-spacing:.04em;padding:3px 8px;border-radius:5px;color:#fff;flex:none;min-width:52px;text-align:center}
+.verb.get{background:var(--get)}.verb.post{background:var(--post)}.verb.put{background:var(--put)}.verb.del{background:var(--delete)}.verb.patch{background:var(--put)}
+.path{font-family:var(--mono);font-size:13.5px;color:var(--ink);font-weight:500}
+.ep .desc{color:var(--muted);font-size:13.5px;margin-left:auto;text-align:right;flex:1;min-width:180px}
+pre{background:var(--code-bg);color:var(--code-ink);font-family:var(--mono);font-size:13px;line-height:1.62;padding:16px 18px;border-radius:10px;overflow-x:auto;margin:14px 0;box-shadow:var(--shadow)}
+pre .c{color:var(--code-faint)}pre .k{color:#4fd0dd}pre .s{color:#9fd8a4}
+code{font-family:var(--mono);font-size:.9em;background:var(--surface-2);padding:1px 6px;border-radius:5px;border:1px solid var(--border)}
+pre code{background:none;border:none;padding:0}
+.note{border:1px solid var(--border);border-left:3px solid var(--accent);background:var(--surface);border-radius:0 9px 9px 0;padding:14px 18px;margin:18px 0;box-shadow:var(--shadow)}
+.note.warn{border-left-color:var(--warn)}
+.note .tag{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);display:block;margin-bottom:5px}
+.note.warn .tag{color:var(--warn)}
+.note p{margin:0;font-size:14.5px;color:var(--ink)}
+.tw{overflow-x:auto;margin:16px 0;border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow)}
+table{border-collapse:collapse;width:100%;font-size:14px;background:var(--surface)}
+th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--border);vertical-align:top}
+th{background:var(--surface-2);font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);font-weight:600;white-space:nowrap}
+tr:last-child td{border-bottom:none}td code{white-space:nowrap}.muted-td{color:var(--muted)}
+.topo{display:flex;align-items:stretch;gap:12px;flex-wrap:wrap;margin:8px 0 4px}
+.node{flex:1;min-width:150px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface);padding:14px 16px;box-shadow:var(--shadow)}
+.node .role{font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);margin-bottom:6px}
+.node .nm{font-weight:640;font-size:15px}.node .meta{color:var(--muted);font-size:13px;margin-top:4px}
+.node.lb{border-style:dashed;border-color:var(--accent)}
+.node.self{border-width:2px;border-color:var(--accent);background:var(--accent-soft)}
+.arrow{display:flex;align-items:center;font-family:var(--mono);color:var(--faint);font-size:20px}
+.stack{display:flex;flex-direction:column;gap:8px;flex:1;min-width:150px}.stack .node{flex:none}
+.chip{font-family:var(--mono);font-size:12px;padding:2px 9px;border-radius:999px;font-weight:600;display:inline-block}
+.chip.pass{color:var(--pass);background:color-mix(in srgb,var(--pass) 14%,transparent);border:1px solid color-mix(in srgb,var(--pass) 40%,transparent)}
+.chip.fail{color:var(--fail);background:color-mix(in srgb,var(--fail) 14%,transparent);border:1px solid color-mix(in srgb,var(--fail) 40%,transparent)}
+.steps{counter-reset:st;list-style:none;padding:0;margin:14px 0;display:flex;flex-direction:column;gap:10px}
+.steps li{counter-increment:st;position:relative;padding-left:44px;min-height:30px}
+.steps li::before{content:counter(st);position:absolute;left:0;top:-2px;width:30px;height:30px;border-radius:8px;background:var(--accent);color:#fff;font-family:var(--mono);font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.steps li .d{color:var(--muted);font-size:14.5px}
+footer{border-top:1px solid var(--border);color:var(--muted);font-size:13.5px}footer .wrap{padding:26px 24px}
+.xref{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:14px}
+.xref a{font-family:var(--mono);font-size:13px}
+.grid2{display:grid;gap:16px;grid-template-columns:1fr}@media(min-width:720px){.grid2{grid-template-columns:1fr 1fr}}
+.card{border:1px solid var(--border);border-radius:10px;background:var(--surface);padding:16px 18px;box-shadow:var(--shadow)}.card h3{margin-top:0}
+</style>
+
+<header class="hero"><div class="wrap">
+  <p class="eyebrow">Testbed · Сервер-мишень</p>
+  <h1>API мишени RSctl</h1>
+  <p class="lede">Как тест-фреймворк по API конфигурирует бэкенд-мишень, управляет её состоянием (готовность/деградация) для провокации реакций балансировщика и читает статистику приёма. Генератор описан в документации RSgen.</p>
+  <div class="pills"><span class="pill"><b>RSctl</b> мишень-бэкенд</span><span class="pill">REST + gRPC</span><span class="pill">ctrl :8443</span><span class="pill">Prometheus /metrics</span></div>
+</div></header>
+<div class="wrap layout">
+  <nav class="toc" aria-label="Содержание"><ol><li><a href="#topo">Топология и роли</a></li><li><a href="#auth">Аутентификация</a></li><li><a href="#dataplane">Плоскость данных</a></li><li><a href="#state">Состояние бэкенда</a></li><li><a href="#stats">Статистика и метрики</a></li><li><a href="#ref">Эндпоинты RSctl</a></li></ol></nav>
+  <main>
+    <section id="topo">
+      <h2><span class="n">01</span>Топология и роли<span class="common">Общее</span></h2>
+      <p class="sub">Стенд из трёх сторон: генератор RSgen льёт трафик на виртуальный адрес балансировщика, тот раскладывает его по бэкендам-мишеням RSctl. Тест-фреймворк конфигурирует и генератор, и мишени по управляющим API и по ходу теста воздействует на балансировщик.</p>
+      <div class="topo">
+        <div class="node "><div class="role">Генератор</div><div class="nm">RSgen</div><div class="meta">трафик на VIP · ctrl :8081</div></div>
+        <div class="arrow">→</div>
+        <div class="node lb"><div class="role">Под тестом</div><div class="nm">Балансировщик (VIP)</div><div class="meta">haproxy / keepalived / IPVS</div></div>
+        <div class="arrow">→</div>
+        <div class="stack">
+          <div class="node self"><div class="role">Бэкенд</div><div class="nm">RSctl · rs1</div><div class="meta">X-Backend: rs1 · :8443</div></div>
+          <div class="node self"><div class="role">Бэкенд</div><div class="nm">RSctl · rs2</div><div class="meta">X-Backend: rs2 · :8443</div></div>
+        </div>
+      </div>
+      <div class="note"><span class="tag">Ключевое соглашение</span>
+        <p>Каждый экземпляр RSctl проставляет в ответ <code>X-Backend: &lt;server_id&gt;</code> (поле <code>backend_header</code>). По нему генератор различает бэкенды и считает распределение — это ось всех проверок балансировки.</p></div>
+    </section>
+    <section id="auth">
+      <h2><span class="n">02</span>Аутентификация<span class="common">Общее</span></h2>
+      <p class="sub">Для машинного доступа обе службы принимают <b>Bearer-токен</b> — достаточно и для чтения, и для изменяющих вызовов (CSRF нужен только сессии панели). Токены выдаются <code>rsctl --gen-token</code>; в конфиге хранится только их хэш. Управляющая плоскость — HTTPS: выдавайте сертификат с корректным SAN из своего PKI и доверяйте его CA во фреймворке.</p>
+      <pre>curl -H <span class="s">"Authorization: Bearer $TOKEN"</span> -k https://rs1.host:8443/api/v1/stats</pre>
+    </section>
+    <section id="dataplane">
+      <h2><span class="n">03</span>Плоскость данных</h2>
+      <p class="sub">Мишень описывается тремя объектами: <b>responses</b> (что отдавать), <b>listeners</b> (где и каким протоколом слушать), <b>routes</b> (какой ответ на какой путь). Все CRUD-управляемы; <code>PATCH</code> меняет на лету, <code>POST /config/save</code> фиксирует на диск.</p>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/responses</span><span class="desc">inline · generated · echo · fault</span></div>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/listeners</span><span class="desc">http·https·h2c·grpc·tcp·udp</span></div>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/routes</span><span class="desc">путь → ответ, флаг health</span></div>
+      <div class="ep"><span class="verb patch">PATCH</span><span class="path">/api/v1/{responses|listeners|routes}/{id}</span><span class="desc">изменение на лету</span></div>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/listeners/{id}/{enable|disable}</span><span class="desc">порт вкл / выкл</span></div>
+      <pre>curl -H "$AUTH" -X POST rs1:8443/api/v1/responses -d <span class="s">'{"id":"home","status_code":200,"body":{"mode":"inline","value":"rs1"}}'</span>
+curl -H "$AUTH" -X POST rs1:8443/api/v1/responses -d <span class="s">'{"id":"ok","status_code":200,"body":{"mode":"inline","value":"ok"}}'</span>
+curl -H "$AUTH" -X POST rs1:8443/api/v1/listeners -d <span class="s">'{"id":"web","proto":"http","bind_addr":"0.0.0.0","port":80,"enabled":true,"default_response_ref":"home"}'</span>
+curl -H "$AUTH" -X POST rs1:8443/api/v1/routes -d <span class="s">'{"id":"hc","path":"/health","match_type":"exact","response_ref":"ok","health":true,"enabled":true}'</span></pre>
+      <div class="note"><span class="tag">Динамика и сломанные ответы</span><p>Ответы поддерживают <code>echo</code> (отражает запрос — уникален на вызов), <code>generated</code> (тело заданного размера) и <code>fault</code> (<code>empty·junk·truncate·blackhole·reset</code>) для негативных сценариев; задержка — <code>delay_ms</code>/<code>delay_jitter_ms</code>. TLS-материал (в т.ч. из Vault PKI) — объект <code>tls</code>, ссылка из слушателя <code>https</code>.</p></div>
+    </section>
+    <section id="state">
+      <h2><span class="n">04</span>Состояние бэкенда</h2>
+      <p class="sub">Главный рычаг тестирования LB: заставить бэкенд провалить health-проверку или деградировать — и наблюдать реакцию балансировщика (вывод из ротации, redispatch, failover). Оба вызова мгновенны, без перезапуска.</p>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/health/ready</span><span class="desc">готовность (readyz → 200/503)</span></div>
+      <div class="ep"><span class="verb post">POST</span><span class="path">/api/v1/health/degrade</span><span class="desc">латентность / ошибки / режим агента</span></div>
+      <pre><span class="c"># вывести из ротации — /readyz отвечает 503</span>
+curl -H "$AUTH" -X POST rs2:8443/api/v1/health/ready -d <span class="s">'{"ready":false}'</span>
+<span class="c"># деградация: 30% → 503, +150мс, агент DRAIN</span>
+curl -H "$AUTH" -X POST rs2:8443/api/v1/health/degrade -d <span class="s">'{"error_rate":0.30,"error_status":503,"extra_latency_ms":150,"agent":"drain"}'</span>
+<span class="c"># снять деградацию</span>
+curl -H "$AUTH" -X POST rs2:8443/api/v1/health/degrade -d <span class="s">'{"error_rate":0}'</span></pre>
+      <div class="tw"><table><thead><tr><th>Поле degrade</th><th>Тип</th><th>Действие</th></tr></thead><tbody>
+        <tr><td><code>error_rate</code></td><td class="muted-td">0..1</td><td>доля ответов, заменяемых на <code>error_status</code></td></tr>
+        <tr><td><code>error_status</code></td><td class="muted-td">int</td><td>код ошибки (напр. 503)</td></tr>
+        <tr><td><code>extra_latency_ms</code></td><td class="muted-td">int</td><td>добавочная задержка</td></tr>
+        <tr><td><code>agent</code></td><td class="muted-td">string</td><td>порт-агент: <code>ready·drain·maint</code></td></tr>
+        <tr><td><code>routes</code></td><td class="muted-td">[string]</td><td>ограничить список маршрутов</td></tr>
+      </tbody></table></div>
+      <div class="note"><span class="tag">Из сценария генератора</span><p>Если в конфиге RSgen включён блок <code>rsctl.servers</code>, шаги сценария <code>rsctl.set_ready</code>/<code>rsctl.rotate_tls</code> сделают это по расписанию прогона — без внешних вызовов фреймворка.</p></div>
+    </section>
+    <section id="stats">
+      <h2><span class="n">05</span>Статистика и метрики мишени<span class="common">Общее</span></h2>
+      <p class="sub">Сколько бэкенд принял и как отвечал — источник для перекрёстной сверки с генератором и для собственных ассертов фреймворка.</p>
+      <div class="ep"><span class="verb get">GET</span><span class="path">/api/v1/stats</span><span class="desc">глобально + по слушателям + rps</span></div>
+      <div class="ep"><span class="verb get">GET</span><span class="path">/api/v1/stats/listeners/{id}</span><span class="desc">статистика слушателя/маршрута</span></div>
+      <div class="ep"><span class="verb get">GET</span><span class="path">/api/v1/stats/requests</span><span class="desc">журнал последних запросов</span></div>
+      <div class="ep"><span class="verb get">GET</span><span class="path">/metrics</span><span class="desc">Prometheus</span></div>
+      <div class="tw"><table><thead><tr><th>Метрика</th><th>Для чего</th></tr></thead><tbody>
+        <tr><td><code>rsctl_requests_total</code> · <code>rsctl_requests_per_second</code></td><td>принято на бэкенде — сверка с отправленным генератором</td></tr>
+        <tr><td><code>rsctl_listener_requests_total{listener}</code></td><td>разбивка приёма по слушателям/протоколам</td></tr>
+      </tbody></table></div>
+      <div class="note warn"><span class="tag">Важно · health-трафик не в rps</span><p>RSctl <b>намеренно</b> исключает health-маршруты (<code>health:true</code>, а также <code>/healthz /livez /readyz</code>) из <code>rsctl_requests_total</code> и <code>rsctl_requests_per_second</code> — иначе опросы LB искажали бы сверку. Поэтому боевой трафик валидируйте по <b>обычному маршруту</b> (rps будет виден), а частоту health-опросов — по <b>route-статистике</b> (<code>/api/v1/stats/listeners/{id}</code>) или журналу <code>/api/v1/stats/requests</code>, не по глобальному rps.</p></div>
+    </section>
+    <section id="ref">
+      <h2><span class="n">06</span>Эндпоинты RSctl</h2>
+      <div class="tw"><table><thead><tr><th>Метод</th><th>Путь</th><th>Назначение</th></tr></thead><tbody>
+        <tr><td><b>POST</b>/GET</td><td><code>/api/v1/{listeners,responses,routes,tls}</code></td><td>CRUD плоскости данных</td></tr>
+        <tr><td><b>POST</b></td><td><code>/api/v1/listeners/{id}/{enable,disable}</code></td><td>порт вкл/выкл</td></tr>
+        <tr><td><b>POST</b></td><td><code>/api/v1/health/ready</code></td><td>готовность бэкенда</td></tr>
+        <tr><td><b>POST</b></td><td><code>/api/v1/health/degrade</code></td><td>деградация</td></tr>
+        <tr><td>GET</td><td><code>/api/v1/stats[/listeners/{id}]</code></td><td>статистика</td></tr>
+        <tr><td>GET</td><td><code>/api/v1/stats/requests</code> · <code>/stats/stream</code></td><td>журнал · SSE</td></tr>
+        <tr><td><b>POST</b></td><td><code>/api/v1/config/save</code></td><td>зафиксировать конфиг на диск</td></tr>
+        <tr><td>GET</td><td><code>/metrics</code> · <code>/readyz</code> · <code>/healthz</code></td><td>Prometheus и пробы для LB</td></tr>
+      </tbody></table></div>
+      <div class="note"><span class="tag">gRPC-фасад</span><p>Тот же набор операций доступен по gRPC одним методом <code>Call(json)</code>.</p></div>
+    </section>
+  </main>
+</div>
+<footer><div class="wrap">Порты в примерах настраиваются. Секреты — через окружение. Про описание нагрузки, проверки и вердикт — см. документацию <b>RSgen</b>.</div></footer>
