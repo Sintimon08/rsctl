@@ -30,6 +30,13 @@ type CompiledResponse struct {
 	Body          []byte
 	DelayMS       int
 	DelayJitterMS int
+
+	// Stream непуст, если тело отдаётся потоком. Тогда Body пуст: содержимое
+	// вычисляется на лету и в памяти не задерживается.
+	Stream *model.StreamSpec
+	// StreamSize и StreamSeed описывают вычисляемое содержимое.
+	StreamSize int64
+	StreamSeed uint64
 }
 
 // CompiledRoute — маршрут, готовый к сопоставлению.
@@ -234,13 +241,20 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 		if err := resp.Validate(); err != nil {
 			return nil, nil, err
 		}
-		body, err := in.Resolver.ResolveBody(resp.Body)
+		var body []byte
+		var err error
+		if resp.Stream == nil {
+			body, err = in.Resolver.ResolveBody(resp.Body)
+		}
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("ответ %s: не удалось получить тело (%v); используется пустое", resp.ID, err))
 			body = nil
 		}
 		ct := resp.ContentType
-		if ct == "" {
+		if ct == "" && resp.Stream != nil {
+			// Содержимого в памяти нет, определять по нему нечего.
+			ct = "application/octet-stream"
+		} else if ct == "" {
 			ct = sniffContentType(body)
 		}
 		compiled[resp.ID] = &CompiledResponse{
@@ -249,6 +263,9 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			ContentType:   ct,
 			Headers:       append([]model.Header(nil), resp.Headers...),
 			Body:          body,
+			Stream:        resp.Stream,
+			StreamSize:    int64(resp.Body.SizeBytes),
+			StreamSeed:    uint64(resp.Body.Seed),
 			DelayMS:       resp.DelayMS,
 			DelayJitterMS: resp.DelayJitterMS,
 		}

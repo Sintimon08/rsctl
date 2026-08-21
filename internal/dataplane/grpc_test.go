@@ -1,7 +1,14 @@
 package dataplane
 
 import (
+	"context"
+	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/rsctl/rsctl/internal/model"
+	"github.com/rsctl/rsctl/internal/payload"
+	"github.com/rsctl/rsctl/internal/router"
 )
 
 // TestHealthCodec проверяет кодирование и разбор сообщений health-протокола.
@@ -99,5 +106,75 @@ func TestGRPCEscapeMessage(t *testing.T) {
 	}
 	if grpcEscapeMessage("ok") != "ok" {
 		t.Error("печатный ASCII менять не следует")
+	}
+}
+
+// TestStreamBody — потоковая отдача должна давать ровно заданный объём с
+// заданным содержимым и держать заданную скорость.
+func TestStreamBody(t *testing.T) {
+	const size = 512 << 10
+	const rate = 2 << 20 // 2 МиБ/с — четверть секунды на этот объём
+
+	resp := &router.CompiledResponse{
+		StatusCode: 200,
+		StreamSize: size,
+		StreamSeed: 12345,
+		Stream:     &model.StreamSpec{RateBytesPerSec: rate, ChunkBytes: 32 << 10},
+	}
+
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	streamBody(context.Background(), rec, resp)
+	took := time.Since(start)
+
+	body := rec.Body.Bytes()
+	if len(body) != size {
+		t.Fatalf("отдано %d байт вместо %d", len(body), size)
+	}
+	if off := payload.Equal(body, 0, 12345); off != -1 {
+		t.Fatalf("содержимое разошлось на смещении %d", off)
+	}
+	// Скорость выдержана: без ограничения этот объём ушёл бы мгновенно.
+	if took < 150*time.Millisecond {
+		t.Fatalf("поток занял %v — ограничение скорости не сработало", took)
+	}
+}
+
+// TestStreamBodyStall — обрыв посреди тела: код ответа уже отправлен, поэтому
+// клиент получает не 504, а недосчитанное тело. Различать эти исходы стенд
+// обязан, иначе timeout server в фазе данных неотличим от него же в фазе
+// заголовков.
+func TestStreamBodyStall(t *testing.T) {
+	resp := &router.CompiledResponse{
+		StatusCode: 200,
+		StreamSize: 100000,
+		StreamSeed: 1,
+		Stream:     &model.StreamSpec{ChunkBytes: 4096, StallAfterBytes: 20000},
+	}
+	rec := httptest.NewRecorder()
+	streamBody(context.Background(), rec, resp)
+	if got := rec.Body.Len(); got != 20000 {
+		t.Fatalf("отдано %d байт вместо 20000", got)
+	}
+}
+
+// TestStreamBodyStopsOnCancel — оборванное клиентом соединение не должно
+// заставлять мишень досылать гигабайты в никуда.
+func TestStreamBodyStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	resp := &router.CompiledResponse{
+		StatusCode: 200,
+		StreamSize: 1 << 30,
+		Stream:     &model.StreamSpec{ChunkBytes: 4096},
+	}
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { streamBody(ctx, rec, resp); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("поток не остановился после отмены")
 	}
 }

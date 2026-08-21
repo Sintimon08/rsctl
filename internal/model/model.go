@@ -256,6 +256,13 @@ type Body struct {
 	Value string `json:"value,omitempty" yaml:"value,omitempty"`
 	// SizeBytes используется при Mode == generated.
 	SizeBytes int `json:"size_bytes,omitempty" yaml:"size_bytes,omitempty"`
+	// Seed задаёт детерминированное содержимое при Mode == generated.
+	//
+	// Нужен длинным передачам: клиент проверяет целостность пятигигабайтной
+	// загрузки, ничего не храня и не зная заранее контрольной суммы —
+	// он вычисляет те же байты из того же числа. Ноль означает постоянный
+	// узнаваемый образец, как было раньше.
+	Seed int64 `json:"seed,omitempty" yaml:"seed,omitempty"`
 }
 
 // Response описывает, что именно вернуть клиенту.
@@ -271,7 +278,47 @@ type Response struct {
 	DelayMS       int `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
 	DelayJitterMS int `json:"delay_jitter_ms,omitempty" yaml:"delay_jitter_ms,omitempty"`
 
+	// Stream включает потоковую отдачу тела.
+	//
+	// Без неё тело материализуется целиком при сборке снимка конфигурации, и
+	// ответ в несколько гигабайт лёг бы в память. А именно такой ответ и
+	// нужен, чтобы проверить мягкий вывод бэкенда: соединение должно жить
+	// достаточно долго, чтобы под ним успело что-то произойти.
+	Stream *StreamSpec `json:"stream,omitempty" yaml:"stream,omitempty"`
+
 	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// StreamSpec описывает потоковую отдачу тела.
+type StreamSpec struct {
+	// RateBytesPerSec ограничивает скорость отдачи; ноль означает «как можно быстрее».
+	RateBytesPerSec int64 `json:"rate_bytes_per_sec,omitempty" yaml:"rate_bytes_per_sec,omitempty"`
+	// ChunkBytes — размер куска; ноль означает значение по умолчанию.
+	ChunkBytes int `json:"chunk_bytes,omitempty" yaml:"chunk_bytes,omitempty"`
+	// StallAfterBytes обрывает поток, отдав указанное число байт.
+	//
+	// Так воспроизводится истечение timeout server в фазе данных: код ответа
+	// уже отправлен и поменять его нельзя, поэтому клиент получает не 504,
+	// а оборванное тело. Это принципиально другой исход, и различать их
+	// стенд обязан.
+	StallAfterBytes int64 `json:"stall_after_bytes,omitempty" yaml:"stall_after_bytes,omitempty"`
+}
+
+// Validate проверяет описание потоковой отдачи.
+func (s *StreamSpec) Validate(id string) error {
+	if s.RateBytesPerSec < 0 {
+		return fmt.Errorf("response %s: rate_bytes_per_sec не может быть отрицательным", id)
+	}
+	if s.ChunkBytes < 0 {
+		return fmt.Errorf("response %s: chunk_bytes не может быть отрицательным", id)
+	}
+	if s.ChunkBytes > 8<<20 {
+		return fmt.Errorf("response %s: chunk_bytes больше восьми мегабайт лишён смысла", id)
+	}
+	if s.StallAfterBytes < 0 {
+		return fmt.Errorf("response %s: stall_after_bytes не может быть отрицательным", id)
+	}
+	return nil
 }
 
 // Validate проверяет описание ответа.
@@ -288,9 +335,13 @@ func (r *Response) Validate() error {
 		if r.Body.SizeBytes < 0 {
 			return fmt.Errorf("response %s: size_bytes не может быть отрицательным", r.ID)
 		}
-		const maxGenerated = 256 << 20 // 256 МиБ — защита от случайного OOM
-		if r.Body.SizeBytes > maxGenerated {
-			return fmt.Errorf("response %s: size_bytes %d превышает лимит %d", r.ID, r.Body.SizeBytes, maxGenerated)
+		// Предел защищает от случайного OOM: тело без потоковой отдачи
+		// материализуется целиком. При stream его нет — содержимое
+		// вычисляется на лету и в памяти не задерживается.
+		const maxGenerated = 256 << 20 // 256 МиБ
+		if r.Stream == nil && r.Body.SizeBytes > maxGenerated {
+			return fmt.Errorf("response %s: size_bytes %d превышает предел %d; "+
+				"для больших тел включите stream", r.ID, r.Body.SizeBytes, maxGenerated)
 		}
 	default:
 		return fmt.Errorf("response %s: неизвестный режим тела %q", r.ID, r.Body.Mode)
@@ -301,6 +352,15 @@ func (r *Response) Validate() error {
 	for _, h := range r.Headers {
 		if strings.TrimSpace(h.Name) == "" {
 			return fmt.Errorf("response %s: пустое имя заголовка", r.ID)
+		}
+	}
+	if r.Stream != nil {
+		if err := r.Stream.Validate(r.ID); err != nil {
+			return err
+		}
+		if r.Body.Mode != BodyGenerated {
+			return fmt.Errorf("response %s: потоковая отдача осмысленна только "+
+				"для body.mode=generated", r.ID)
 		}
 	}
 	return nil

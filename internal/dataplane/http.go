@@ -17,6 +17,7 @@ import (
 	"github.com/rsctl/rsctl/internal/certstore"
 	"github.com/rsctl/rsctl/internal/metrics"
 	"github.com/rsctl/rsctl/internal/model"
+	"github.com/rsctl/rsctl/internal/payload"
 	"github.com/rsctl/rsctl/internal/router"
 )
 
@@ -483,7 +484,10 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 	}
 	// Явная длина позволяет клиенту переиспользовать соединение
 	// и избавляет от chunked-кодирования.
-	if len(resp.Body) > 0 {
+	switch {
+	case resp.Stream != nil && resp.StreamSize > 0:
+		hdr.Set("Content-Length", strconv.FormatInt(resp.StreamSize, 10))
+	case len(resp.Body) > 0:
 		hdr.Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	}
 
@@ -493,8 +497,67 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 	if r.Method == http.MethodHead || !bodyAllowed(resp.StatusCode) {
 		return
 	}
+	if resp.Stream != nil {
+		streamBody(r.Context(), w, resp)
+		return
+	}
 	if len(resp.Body) > 0 {
 		w.Write(resp.Body)
+	}
+}
+
+// streamBody отдаёт вычисляемое тело кусками с ограничением скорости.
+//
+// Ограничение скорости стоит на стороне мишени, а не клиента, потому что
+// проверяется именно поведение балансировщика под длинной передачей: она
+// обязана прожить достаточно, чтобы под ней успели вывести бэкенд или
+// перезагрузить конфигурацию.
+func streamBody(ctx context.Context, w http.ResponseWriter, resp *router.CompiledResponse) {
+	chunk := resp.Stream.ChunkBytes
+	if chunk <= 0 {
+		chunk = 64 << 10
+	}
+	buf := make([]byte, chunk)
+	flusher, _ := w.(http.Flusher)
+
+	limit := resp.StreamSize
+	if stall := resp.Stream.StallAfterBytes; stall > 0 && stall < limit {
+		// Обрыв посреди тела: код ответа уже отправлен, поменять его нельзя,
+		// поэтому клиент получает не 504, а недосчитанное тело.
+		limit = stall
+	}
+
+	start := time.Now()
+	var sent int64
+	for sent < limit {
+		if ctx.Err() != nil {
+			return
+		}
+		n := int64(chunk)
+		if rest := limit - sent; rest < n {
+			n = rest
+		}
+		payload.Fill(buf[:n], sent, resp.StreamSeed)
+		if _, err := w.Write(buf[:n]); err != nil {
+			return
+		}
+		sent += n
+		if flusher != nil {
+			flusher.Flush()
+		}
+
+		// Темп выдерживается по общему объёму, а не по паузе между кусками:
+		// так накопленная погрешность не уводит скорость от заданной.
+		if rate := resp.Stream.RateBytesPerSec; rate > 0 {
+			want := time.Duration(float64(sent) / float64(rate) * float64(time.Second))
+			if sleep := want - time.Since(start); sleep > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(sleep):
+				}
+			}
+		}
 	}
 }
 
