@@ -4,6 +4,7 @@
 package model
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net"
 	"regexp"
@@ -250,6 +251,15 @@ type Listener struct {
 
 	// TLSRef — идентификатор TLSConfig, обязателен для https.
 	TLSRef string `json:"tls_ref,omitempty" yaml:"tls_ref,omitempty"`
+	// TLSRefs — дополнительные конфигурации, выбираемые по SNI.
+	//
+	// Так проверяются `crt-list` и `strict-sni` у haproxy: разные имена
+	// обязаны получать разные сертификаты, а имя без своего сертификата —
+	// либо запасной, либо отказ рукопожатия.
+	TLSRefs []string `json:"tls_refs,omitempty" yaml:"tls_refs,omitempty"`
+	// StrictSNI отказывает в рукопожатии, если имя не совпало ни с одним
+	// сертификатом, вместо предъявления запасного.
+	StrictSNI bool `json:"strict_sni,omitempty" yaml:"strict_sni,omitempty"`
 
 	// DefaultResponseRef — ответ по умолчанию, если ни один маршрут не совпал (HTTP-семейство).
 	DefaultResponseRef string `json:"default_response_ref,omitempty" yaml:"default_response_ref,omitempty"`
@@ -368,6 +378,20 @@ type Response struct {
 	DelayMS       int `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
 	DelayJitterMS int `json:"delay_jitter_ms,omitempty" yaml:"delay_jitter_ms,omitempty"`
 
+	// Echo возвращает клиенту описание его собственного запроса.
+	//
+	// Единственный способ увидеть, что дошло до бэкенда: заголовки после
+	// правки, адрес источника после PROXY protocol, имя из SNI, параметры
+	// рукопожатия, клиентский сертификат. Без него `option forwardfor`,
+	// `originalto` и правка заголовков не проверяются вовсе.
+	Echo *EchoSpec `json:"echo,omitempty" yaml:"echo,omitempty"`
+
+	// SessionCookie заставляет мишень выдавать собственную сессионную куку.
+	//
+	// Без неё не включаются `cookie rewrite` и `cookie prefix` у haproxy —
+	// им нечего переписывать, — а `stick store-response` нечего запоминать.
+	SessionCookie *SessionCookieSpec `json:"session_cookie,omitempty" yaml:"session_cookie,omitempty"`
+
 	// Fault ломает ответ способом, который нельзя выразить кодом.
 	//
 	// Пустой ответ, мусор вместо HTTP, обрыв тела, молчание, сброс — каждый
@@ -384,6 +408,100 @@ type Response struct {
 	Stream *StreamSpec `json:"stream,omitempty" yaml:"stream,omitempty"`
 
 	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// EchoSpec описывает, насколько подробно мишень описывает запрос.
+type EchoSpec struct {
+	// Level — basic (метод, путь, адрес источника), headers (плюс заголовки)
+	// или full (плюс параметры TLS и клиентский сертификат).
+	Level string `json:"level,omitempty" yaml:"level,omitempty"`
+	// RevealHeaders — чувствительные заголовки, которые всё же показать.
+	//
+	// По умолчанию Authorization, Cookie и Proxy-Authorization заменяются
+	// пометкой: эхо запроса возвращает всё, что прислал клиент, и на стенде
+	// с настоящими учётными данными это была бы утечка. Показать их можно,
+	// но только назвав поимённо.
+	RevealHeaders []string `json:"reveal_headers,omitempty" yaml:"reveal_headers,omitempty"`
+}
+
+// Validate проверяет описание эха.
+func (e *EchoSpec) Validate(id string) error {
+	switch e.Level {
+	case "", "basic", "headers", "full":
+	default:
+		return fmt.Errorf("response %s: неизвестный уровень эха %q; "+
+			"допустимы basic, headers и full", id, e.Level)
+	}
+	return nil
+}
+
+// LevelOr возвращает уровень подробности, приводя пустой к headers.
+func (e *EchoSpec) LevelOr() string {
+	if e.Level == "" {
+		return "headers"
+	}
+	return e.Level
+}
+
+// Reveals сообщает, показывать ли чувствительный заголовок целиком.
+func (e *EchoSpec) Reveals(name string) bool {
+	for _, n := range e.RevealHeaders {
+		if strings.EqualFold(n, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionCookieSpec описывает сессионную куку мишени.
+type SessionCookieSpec struct {
+	// Name — имя куки; пусто означает RSCTLID.
+	Name string `json:"name,omitempty" yaml:"name,omitempty"`
+	// Value — значение; пусто означает идентификатор сервера.
+	//
+	// Идентификатор по умолчанию не случаен: балансировщик с `cookie
+	// <name> insert indirect` подменяет значение своим, и увидеть подмену
+	// можно, только зная, что было до неё.
+	Value string `json:"value,omitempty" yaml:"value,omitempty"`
+	Path  string `json:"path,omitempty" yaml:"path,omitempty"`
+	// MaxAgeSeconds — время жизни; ноль означает сессионную куку.
+	MaxAgeSeconds int `json:"max_age_seconds,omitempty" yaml:"max_age_seconds,omitempty"`
+	// HTTPOnly и Secure нужны проверке одноимённых модификаторов haproxy.
+	HTTPOnly bool `json:"http_only,omitempty" yaml:"http_only,omitempty"`
+	Secure   bool `json:"secure,omitempty" yaml:"secure,omitempty"`
+	// Domain и SameSite — для полноты набора атрибутов.
+	Domain   string `json:"domain,omitempty" yaml:"domain,omitempty"`
+	SameSite string `json:"same_site,omitempty" yaml:"same_site,omitempty"`
+	// OnlyIfAbsent выдаёт куку только тогда, когда клиент её не прислал.
+	//
+	// Так ведёт себя настоящее приложение, и только так наблюдаема разница
+	// между `insert` и `rewrite`: во втором случае балансировщик правит уже
+	// выданную мишенью куку, а выдаётся она один раз.
+	OnlyIfAbsent bool `json:"only_if_absent,omitempty" yaml:"only_if_absent,omitempty"`
+}
+
+// Validate проверяет описание куки.
+func (c *SessionCookieSpec) Validate(id string) error {
+	if strings.ContainsAny(c.NameOr(), " ;,=") {
+		return fmt.Errorf("response %s: имя куки %q содержит недопустимые символы", id, c.NameOr())
+	}
+	if c.MaxAgeSeconds < 0 {
+		return fmt.Errorf("response %s: max_age_seconds не может быть отрицательным", id)
+	}
+	switch strings.ToLower(c.SameSite) {
+	case "", "lax", "strict", "none":
+	default:
+		return fmt.Errorf("response %s: same_site должен быть lax, strict или none", id)
+	}
+	return nil
+}
+
+// NameOr возвращает имя куки, подставляя значение по умолчанию.
+func (c *SessionCookieSpec) NameOr() string {
+	if c.Name == "" {
+		return "RSCTLID"
+	}
+	return c.Name
 }
 
 // StreamSpec описывает потоковую отдачу тела.
@@ -453,6 +571,16 @@ func (r *Response) Validate() error {
 	}
 	if r.Fault != nil {
 		if err := r.Fault.Validate(r.ID); err != nil {
+			return err
+		}
+	}
+	if r.Echo != nil {
+		if err := r.Echo.Validate(r.ID); err != nil {
+			return err
+		}
+	}
+	if r.SessionCookie != nil {
+		if err := r.SessionCookie.Validate(r.ID); err != nil {
 			return err
 		}
 	}
@@ -540,7 +668,32 @@ type TLSConfig struct {
 	TTL        string   `json:"ttl,omitempty" yaml:"ttl,omitempty"`
 
 	MinVersion string   `json:"min_version,omitempty" yaml:"min_version,omitempty"` // "1.2" | "1.3"
+	MaxVersion string   `json:"max_version,omitempty" yaml:"max_version,omitempty"` // "1.2" | "1.3"
 	ALPN       []string `json:"alpn,omitempty" yaml:"alpn,omitempty"`
+	// CipherSuites ограничивает набор шифров для TLS 1.2 именами Go.
+	//
+	// Нужен негативным тестам: `ciphers` у haproxy проверяется тем, что
+	// стороны не договорились, а не тем, что договорились.
+	CipherSuites []string `json:"cipher_suites,omitempty" yaml:"cipher_suites,omitempty"`
+
+	// ClientAuth — проверка клиентского сертификата: none, optional
+	// или required.
+	//
+	// Различать optional и required обязательно: у haproxy это `verify
+	// optional` против `verify required`, и разница видна только тем, что
+	// клиент без сертификата в первом случае обслуживается, а во втором нет.
+	ClientAuth string `json:"client_auth,omitempty" yaml:"client_auth,omitempty"`
+	// ClientCAPEM — PEM корней, которым доверяет проверка клиента.
+	ClientCAPEM string `json:"client_ca_pem,omitempty" yaml:"client_ca_pem,omitempty"`
+	// ClientCAFile — путь к тем же корням на диске.
+	ClientCAFile string `json:"client_ca_file,omitempty" yaml:"client_ca_file,omitempty"`
+
+	// SNI — имена, для которых предъявляется этот сертификат.
+	//
+	// Пусто означает «для любого имени». Несколько конфигураций на одном
+	// слушателе выбираются по этому полю — так проверяются `crt-list`
+	// и `strict-sni`.
+	SNI []string `json:"sni,omitempty" yaml:"sni,omitempty"`
 
 	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
 }
@@ -574,6 +727,28 @@ func (t *TLSConfig) Validate() error {
 	case "", "1.2", "1.3":
 	default:
 		return fmt.Errorf("tls %s: min_version должен быть 1.2 или 1.3", t.ID)
+	}
+	switch t.MaxVersion {
+	case "", "1.2", "1.3":
+	default:
+		return fmt.Errorf("tls %s: max_version должен быть 1.2 или 1.3", t.ID)
+	}
+	if t.MinVersion == "1.3" && t.MaxVersion == "1.2" {
+		return fmt.Errorf("tls %s: min_version выше max_version", t.ID)
+	}
+	switch t.ClientAuth {
+	case "", "none", "optional", "required":
+	default:
+		return fmt.Errorf("tls %s: client_auth должен быть none, optional или required", t.ID)
+	}
+	if t.NeedsClientCA() && t.ClientCAPEM == "" && t.ClientCAFile == "" {
+		return fmt.Errorf("tls %s: client_auth=%s требует client_ca_pem или client_ca_file — "+
+			"иначе проверять сертификат не по чему", t.ID, t.ClientAuth)
+	}
+	for _, name := range t.CipherSuites {
+		if _, ok := CipherByName(name); !ok {
+			return fmt.Errorf("tls %s: неизвестный шифр %q", t.ID, name)
+		}
 	}
 	for _, ip := range t.IPSans {
 		if net.ParseIP(ip) == nil {
@@ -636,6 +811,66 @@ func (h *HealthState) DegradesRoute(id string, isHealth bool) bool {
 		}
 	}
 	return false
+}
+
+// NeedsClientCA сообщает, нужна ли проверке клиентских сертификатов цепочка.
+func (t *TLSConfig) NeedsClientCA() bool {
+	return t.ClientAuth == "optional" || t.ClientAuth == "required"
+}
+
+// MatchesSNI сообщает, предъявляется ли этот сертификат для имени.
+//
+// Пустой список означает «для любого имени»: конфигурация без SNI — это
+// обычный единственный сертификат слушателя.
+func (t *TLSConfig) MatchesSNI(name string) bool {
+	if len(t.SNI) == 0 {
+		return true
+	}
+	for _, pattern := range t.SNI {
+		if matchHostPattern(pattern, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchHostPattern сравнивает имя с образцом, допуская ведущую звёздочку.
+func matchHostPattern(pattern, name string) bool {
+	pattern = strings.ToLower(pattern)
+	name = strings.ToLower(name)
+	if pattern == name {
+		return true
+	}
+	if !strings.HasPrefix(pattern, "*.") {
+		return false
+	}
+	// Звёздочка покрывает ровно одну метку: *.example.org подходит к
+	// a.example.org, но не к a.b.example.org — так же, как у haproxy.
+	suffix := pattern[1:]
+	if !strings.HasSuffix(name, suffix) {
+		return false
+	}
+	head := name[:len(name)-len(suffix)]
+	return head != "" && !strings.Contains(head, ".")
+}
+
+// CipherByName переводит имя шифра в его код.
+//
+// Список ограничен тем, что предлагает Go: договориться о шифре, которого нет
+// в реализации, всё равно нельзя, а молча принять неизвестное имя значило бы
+// сделать негативный тест ложноположительным.
+func CipherByName(name string) (uint16, bool) {
+	for _, c := range tls.CipherSuites() {
+		if strings.EqualFold(c.Name, name) {
+			return c.ID, true
+		}
+	}
+	for _, c := range tls.InsecureCipherSuites() {
+		if strings.EqualFold(c.Name, name) {
+			return c.ID, true
+		}
+	}
+	return 0, false
 }
 
 // Snapshot — полный слепок управляемого состояния сервера.

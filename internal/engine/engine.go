@@ -507,6 +507,7 @@ func (e *Engine) startListener(ctx context.Context, l *model.Listener) error {
 		Observer:      e.reqLog,
 		ServerID:      e.cfg.ServerID,
 		BackendHeader: e.cfg.BackendHeader,
+		TLSSpec:       e.tlsSpec,
 	}
 	runner, err := dataplane.New(l, deps)
 	if err != nil {

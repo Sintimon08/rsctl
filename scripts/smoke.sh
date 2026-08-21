@@ -59,6 +59,8 @@ state:
     - {id: home, status_code: 200, body: {mode: inline, value: "SMOKE-OK"}}
     - {id: teapot, status_code: 418, body: {mode: inline, value: "teapot"}}
     - {id: healthy, status_code: 200, body: {mode: inline, value: "healthy"}}
+    - {id: echoed, status_code: 200, body: {mode: inline, value: ""}, echo: {level: full}}
+    - {id: cookied, status_code: 200, body: {mode: inline, value: "ok"}, session_cookie: {name: SERVERID, http_only: true, only_if_absent: true}}
     - {id: broken-empty, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: empty}}
     - {id: broken-junk, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: junk}}
     - {id: broken-hole, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: blackhole, hold_ms: 1500}}
@@ -70,6 +72,8 @@ state:
   routes:
     - {id: tea, path: /tea, match_type: exact, response_ref: teapot, enabled: true}
     - {id: hc, path: /hc, match_type: exact, response_ref: healthy, health: true, enabled: true}
+    - {id: echo, path: /echo, match_type: exact, response_ref: echoed, enabled: true}
+    - {id: cookie, path: /cookie, match_type: exact, response_ref: cookied, enabled: true}
     - {id: bad-empty, path: /bad/empty, match_type: exact, response_ref: broken-empty, enabled: true}
     - {id: bad-junk, path: /bad/junk, match_type: exact, response_ref: broken-junk, enabled: true}
     - {id: bad-hole, path: /bad/hole, match_type: exact, response_ref: broken-hole, enabled: true}
@@ -98,6 +102,29 @@ step "Data-plane"
   && ok "маршрут с нестандартным кодом (418)" || bad "маршрут /tea"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/readyz")" == "200" ]] \
   && ok "/readyz отвечает 200" || bad "/readyz"
+
+step "Эхо запроса и сессионная кука"
+E=$(curl -s --max-time 3 -H 'X-Forwarded-For: 10.0.0.7' -H 'Authorization: Bearer секрет' \
+  "http://127.0.0.1:$HTTP_PORT/echo?a=1")
+[[ "$(echo "$E" | python3 -c "import json,sys; print(json.load(sys.stdin)['headers']['X-Forwarded-For'])")" == "10.0.0.7" ]] \
+  && ok "эхо вернуло заголовок" || bad "эхо не вернуло заголовок ($E)"
+# Эхо возвращает всё, что прислал клиент: на стенде с настоящими учётными
+# данными показ Authorization был бы утечкой через обычный GET.
+[[ "$(echo "$E" | python3 -c "import json,sys; print(json.load(sys.stdin)['headers']['Authorization'])")" == "<скрыто>" ]] \
+  && ok "чувствительный заголовок скрыт" || bad "чувствительный заголовок показан"
+[[ "$(echo "$E" | python3 -c "import json,sys; print(json.load(sys.stdin)['server_id'])")" == "smoke-rs1" ]] \
+  && ok "эхо назвало мишень" || bad "эхо не назвало мишень"
+
+C=$(curl -s -D - -o /dev/null --max-time 3 "http://127.0.0.1:$HTTP_PORT/cookie" | grep -i '^set-cookie:')
+echo "$C" | grep -qi "SERVERID=smoke-rs1" \
+  && ok "сессионная кука выдана со значением сервера" || bad "сессионная кука не выдана ($C)"
+echo "$C" | grep -qi "HttpOnly" \
+  && ok "атрибуты куки сохранены" || bad "атрибут HttpOnly потерян"
+# only_if_absent: повторно кука не выдаётся — так ведёт себя приложение, и
+# только так наблюдаема разница между insert и rewrite.
+C2=$(curl -s -D - -o /dev/null --max-time 3 -H 'Cookie: SERVERID=already' \
+  "http://127.0.0.1:$HTTP_PORT/cookie" | grep -ci '^set-cookie:')
+[[ "$C2" == "0" ]] && ok "кука не выдаётся повторно" || bad "кука выдана повторно"
 
 step "Плохие ответы"
 # Пустой ответ: curl обязан сообщить об отсутствии ответа, а не о коде.

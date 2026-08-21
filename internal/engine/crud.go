@@ -426,6 +426,23 @@ func (e *Engine) TLSConfigs() []*model.TLSConfig {
 	return out
 }
 
+// tlsSpec отдаёт описание TLS-конфигурации слушателям.
+//
+// Возвращается копия: описание живёт под общим мьютексом и меняется вместе с
+// остальным состоянием, а слушатель читает его в момент рукопожатия.
+// Секреты при этом остаются на месте, в отличие от TLSConfigs: сертификат и
+// ключ слушателю нужны, а наружу они не уходят.
+func (e *Engine) tlsSpec(id string) *model.TLSConfig {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	t, ok := e.tlsCfgs[id]
+	if !ok {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
 // CreateTLS добавляет TLS-конфигурацию и получает для неё сертификат.
 func (e *Engine) CreateTLS(ctx context.Context, t *model.TLSConfig) error {
 	if t.ID == "" {

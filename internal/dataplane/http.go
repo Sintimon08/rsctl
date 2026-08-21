@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -43,6 +44,8 @@ type httpRunner struct {
 	// health — счётчики запросов к проверкам здоровья, отдельно от боевых.
 	health *metrics.Stats
 	holder *certstore.Holder
+	// tlsCfg — готовая конфигурация TLS; nil для открытых слушателей.
+	tlsCfg *tls.Config
 
 	mu        sync.Mutex
 	servers   []*http.Server
@@ -67,8 +70,48 @@ func newHTTPRunner(l *model.Listener, deps Deps) (*httpRunner, error) {
 		if r.holder == nil {
 			return nil, fmt.Errorf("слушатель %s: не удалось получить держатель сертификата %q", l.ID, l.TLSRef)
 		}
+		cfg, err := r.buildListenerTLS()
+		if err != nil {
+			return nil, err
+		}
+		r.tlsCfg = cfg
 	}
 	return r, nil
+}
+
+// buildListenerTLS собирает конфигурацию TLS слушателя из его описаний.
+//
+// Основная конфигурация задаёт версии, шифры и проверку клиента;
+// дополнительные добавляют сертификаты, выбираемые по SNI.
+func (h *httpRunner) buildListenerTLS() (*tls.Config, error) {
+	spec := h.tlsSpec(h.listener.TLSRef)
+	variants := []tlsVariant{{spec: spec, holder: h.holder}}
+	for _, ref := range h.listener.TLSRefs {
+		if ref == h.listener.TLSRef {
+			continue
+		}
+		holder := ensureCerts(h.deps.Certs, ref)
+		if holder == nil {
+			return nil, fmt.Errorf("слушатель %s: нет держателя сертификата %q", h.listener.ID, ref)
+		}
+		variants = append(variants, tlsVariant{spec: h.tlsSpec(ref), holder: holder})
+	}
+	return buildTLSConfig(h.listener, variants)
+}
+
+// tlsSpec достаёт описание конфигурации, подставляя пустое при отсутствии.
+//
+// Пустое описание равнозначно поведению по умолчанию: TLS 1.2, ALPN h2 и
+// http/1.1, без проверки клиента. Отказывать здесь нельзя — держатель
+// сертификата может существовать и без описания, например до первой загрузки
+// состояния.
+func (h *httpRunner) tlsSpec(id string) *model.TLSConfig {
+	if h.deps.TLSSpec != nil {
+		if spec := h.deps.TLSSpec(id); spec != nil {
+			return spec
+		}
+	}
+	return &model.TLSConfig{ID: id}
 }
 
 // useTLS сообщает, обслуживается ли слушатель поверх TLS.
@@ -182,7 +225,7 @@ func (h *httpRunner) buildServer(handler http.Handler) *http.Server {
 	}
 
 	if h.useTLS() {
-		srv.TLSConfig = certstore.TLSConfig(h.holder, "", nil)
+		srv.TLSConfig = h.tlsCfg.Clone()
 		// Явно включаем поддержку HTTP/2 поверх TLS.
 		if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
 			h.deps.Log.Warn("не удалось настроить HTTP/2", "слушатель", h.listener.ID, "ошибка", err)
@@ -506,6 +549,19 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 	// Собственная задержка ответа плюс случайный разброс.
 	if d := responseDelay(resp); d > 0 {
 		sleepFor(d)
+	}
+
+	// Кука выдаётся до записи заголовков и одинаково для эха и обычного
+	// ответа: балансировщик правит её независимо от того, что в теле.
+	if c := resp.SessionCookie; c != nil {
+		applySessionCookie(w, r, c, h.deps.ServerID)
+	}
+
+	// Эхо запроса заменяет тело целиком: смысл в том, чтобы вернуть
+	// клиенту то, что дошло, а не то, что задумано ответом.
+	if resp.Echo != nil {
+		h.writeEcho(w, r, resp)
+		return
 	}
 
 	hdr := w.Header()

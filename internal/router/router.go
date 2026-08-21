@@ -34,6 +34,10 @@ type CompiledResponse struct {
 	// Fault непуст, если ответ ломается способом, который нельзя выразить
 	// кодом: пустой ответ, мусор, обрыв тела, молчание, сброс.
 	Fault *model.FaultSpec
+	// Echo непуст, если вместо тела возвращается описание запроса.
+	Echo *model.EchoSpec
+	// SessionCookie непуст, если мишень выдаёт собственную сессионную куку.
+	SessionCookie *model.SessionCookieSpec
 
 	// Stream непуст, если тело отдаётся потоком. Тогда Body пуст: содержимое
 	// вычисляется на лету и в памяти не задерживается.
@@ -271,6 +275,8 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			Headers:       append([]model.Header(nil), resp.Headers...),
 			Body:          body,
 			Fault:         resp.Fault,
+			Echo:          resp.Echo,
+			SessionCookie: resp.SessionCookie,
 			Stream:        resp.Stream,
 			StreamSize:    int64(resp.Body.SizeBytes),
 			StreamSeed:    uint64(resp.Body.Seed),
