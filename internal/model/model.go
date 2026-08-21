@@ -81,6 +81,96 @@ const (
 	BodyGenerated BodyMode = "generated"
 )
 
+// FaultMode — способ сломать ответ.
+//
+// Всё, что нельзя выразить кодом ответа. Балансировщик различает эти случаи
+// по-разному: haproxy отвечает на них 502 с разными флагами завершения
+// (`SH` на пустой ответ, `SD` на обрыв тела), а `retry-on empty-response`
+// и `junk-response` вообще существуют только ради двух из них.
+type FaultMode string
+
+const (
+	// FaultEmpty закрывает соединение, не отправив ни байта.
+	// Это `empty-response` у haproxy и флаг завершения SH.
+	FaultEmpty FaultMode = "empty"
+	// FaultJunk отправляет не-HTTP байты и закрывает соединение.
+	// Это `junk-response`: балансировщик обязан отличить его от пустого.
+	FaultJunk FaultMode = "junk"
+	// FaultTruncate отдаёт заголовки и часть тела, затем рвёт соединение.
+	//
+	// Отличается от stall_after_bytes тем, что соединение именно рвётся, а
+	// не замолкает: у первого исход — ошибка чтения, у второго — зависание
+	// до клиентского таймаута, и это разные болезни.
+	FaultTruncate FaultMode = "truncate"
+	// FaultBlackhole принимает соединение и молчит.
+	//
+	// Так проверяются `timeout connect` против `timeout server`: соединение
+	// установлено, значит отказ будет по второму, а не по первому.
+	FaultBlackhole FaultMode = "blackhole"
+	// FaultReset отвечает сбросом соединения (RST) вместо ответа.
+	FaultReset FaultMode = "reset"
+)
+
+// FaultSpec описывает, как именно ответ ломается.
+type FaultSpec struct {
+	Mode FaultMode `json:"mode" yaml:"mode"`
+	// Percent — доля запросов, на которых срабатывает поломка, 0..100.
+	// Ноль означает сто процентов.
+	//
+	// Доля, а не «всегда», нужна ретраям: чтобы проверить, что повтор на
+	// другом сервере даёт клиенту успех, часть ответов обязана быть целой.
+	Percent int `json:"percent,omitempty" yaml:"percent,omitempty"`
+	// AfterBytes — сколько байт тела отдать до обрыва в режиме truncate.
+	AfterBytes int64 `json:"after_bytes,omitempty" yaml:"after_bytes,omitempty"`
+	// HoldMS — сколько держать соединение в режиме blackhole; ноль означает
+	// «до конца запроса», то есть до клиентского таймаута.
+	HoldMS int `json:"hold_ms,omitempty" yaml:"hold_ms,omitempty"`
+	// Junk — что именно отправить в режиме junk; пусто означает образец
+	// по умолчанию, заведомо непохожий на HTTP.
+	Junk string `json:"junk,omitempty" yaml:"junk,omitempty"`
+}
+
+// Validate проверяет описание поломки.
+func (f *FaultSpec) Validate(id string) error {
+	switch f.Mode {
+	case FaultEmpty, FaultJunk, FaultTruncate, FaultBlackhole, FaultReset:
+	case "":
+		return fmt.Errorf("response %s: у fault не задан mode", id)
+	default:
+		return fmt.Errorf("response %s: неизвестный режим поломки %q", id, f.Mode)
+	}
+	if f.Percent < 0 || f.Percent > 100 {
+		return fmt.Errorf("response %s: fault.percent должен быть в диапазоне 0..100", id)
+	}
+	if f.AfterBytes < 0 {
+		return fmt.Errorf("response %s: fault.after_bytes не может быть отрицательным", id)
+	}
+	if f.HoldMS < 0 {
+		return fmt.Errorf("response %s: fault.hold_ms не может быть отрицательным", id)
+	}
+	if f.Mode != FaultTruncate && f.AfterBytes > 0 {
+		return fmt.Errorf("response %s: fault.after_bytes осмысленно только при mode: truncate", id)
+	}
+	if f.Mode != FaultBlackhole && f.HoldMS > 0 {
+		return fmt.Errorf("response %s: fault.hold_ms осмысленно только при mode: blackhole", id)
+	}
+	if f.Mode != FaultJunk && f.Junk != "" {
+		return fmt.Errorf("response %s: fault.junk осмысленно только при mode: junk", id)
+	}
+	return nil
+}
+
+// Fires решает, сработает ли поломка на очередном запросе.
+func (f *FaultSpec) Fires(roll int) bool {
+	if f == nil {
+		return false
+	}
+	if f.Percent <= 0 || f.Percent >= 100 {
+		return true
+	}
+	return roll < f.Percent
+}
+
 // TLSSource — откуда берётся сертификат.
 type TLSSource string
 
@@ -278,6 +368,13 @@ type Response struct {
 	DelayMS       int `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
 	DelayJitterMS int `json:"delay_jitter_ms,omitempty" yaml:"delay_jitter_ms,omitempty"`
 
+	// Fault ломает ответ способом, который нельзя выразить кодом.
+	//
+	// Пустой ответ, мусор вместо HTTP, обрыв тела, молчание, сброс — каждый
+	// из них балансировщик обрабатывает по-своему, и без них непроверяемы
+	// ни retry-on, ни половина таймаутов.
+	Fault *FaultSpec `json:"fault,omitempty" yaml:"fault,omitempty"`
+
 	// Stream включает потоковую отдачу тела.
 	//
 	// Без неё тело материализуется целиком при сборке снимка конфигурации, и
@@ -354,6 +451,11 @@ func (r *Response) Validate() error {
 			return fmt.Errorf("response %s: пустое имя заголовка", r.ID)
 		}
 	}
+	if r.Fault != nil {
+		if err := r.Fault.Validate(r.ID); err != nil {
+			return err
+		}
+	}
 	if r.Stream != nil {
 		if err := r.Stream.Validate(r.ID); err != nil {
 			return err
@@ -377,7 +479,17 @@ type Route struct {
 	MatchType   MatchType `json:"match_type" yaml:"match_type"`
 	ResponseRef string    `json:"response_ref" yaml:"response_ref"`
 	// Priority: больше — важнее. При равенстве приоритета выигрывает более специфичное совпадение.
-	Priority  int       `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Priority int `json:"priority,omitempty" yaml:"priority,omitempty"`
+	// Health помечает маршрут как проверку здоровья.
+	//
+	// Даёт две вещи, которых нельзя добиться обычным маршрутом. Во-первых,
+	// счётчики такого маршрута не смешиваются с боевыми: сверка «сколько
+	// отправил генератор — сколько обслужили мишени» иначе всегда расходилась
+	// бы на число проверок здоровья, а их делает балансировщик, а не
+	// генератор. Во-вторых, деградация на него не действует — именно так
+	// воспроизводится частичный отказ: боевой путь отдаёт ошибки, health
+	// остаётся зелёным, и балансировщик обязан заметить это сам.
+	Health    bool      `json:"health,omitempty" yaml:"health,omitempty"`
 	Enabled   bool      `json:"enabled" yaml:"enabled"`
 	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
 }
@@ -481,6 +593,14 @@ type HealthState struct {
 	ErrorRate float64 `json:"error_rate" yaml:"error_rate"`
 	// ErrorStatus — код, возвращаемый при срабатывании ErrorRate.
 	ErrorStatus int `json:"error_status" yaml:"error_status"`
+	// Routes ограничивает деградацию перечисленными маршрутами.
+	//
+	// Пустой список означает «все боевые маршруты»; маршруты с признаком
+	// health не деградируют никогда. Ограничение нужно, когда отказать
+	// должен один путь из нескольких: у haproxy этому соответствует
+	// `observe layer7` с `on-error`, срабатывающий по боевому трафику при
+	// зелёной проверке здоровья.
+	Routes []string `json:"routes,omitempty" yaml:"routes,omitempty"`
 }
 
 // Validate проверяет параметры деградации.
@@ -494,7 +614,28 @@ func (h *HealthState) Validate() error {
 	if h.ErrorStatus != 0 && (h.ErrorStatus < 100 || h.ErrorStatus > 599) {
 		return fmt.Errorf("health: error_status %d вне диапазона 100..599", h.ErrorStatus)
 	}
+	for _, id := range h.Routes {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("health: пустой идентификатор маршрута в routes")
+		}
+	}
 	return nil
+}
+
+// DegradesRoute сообщает, действует ли деградация на маршрут.
+func (h *HealthState) DegradesRoute(id string, isHealth bool) bool {
+	if isHealth {
+		return false
+	}
+	if len(h.Routes) == 0 {
+		return true
+	}
+	for _, r := range h.Routes {
+		if r == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Snapshot — полный слепок управляемого состояния сервера.

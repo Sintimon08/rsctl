@@ -274,6 +274,13 @@ const historyLen = 600
 // с указателем, поэтому обращений к мапе и блокировок в обработчике запроса нет.
 type Registry struct {
 	Global Stats
+	// Health — счётчики запросов к проверкам здоровья, отдельно от боевых.
+	//
+	// Разделение обязательно для сверки «сколько отправил генератор — сколько
+	// обслужили мишени»: проверки здоровья делает балансировщик, а не
+	// генератор, и в общем счётчике они выглядели бы как расхождение,
+	// растущее пропорционально длительности прогона.
+	Health Stats
 
 	mu        sync.RWMutex
 	listeners map[string]*Stats
@@ -383,6 +390,7 @@ func (r *Registry) RouteIDs() []string {
 // Reset обнуляет все счётчики и историю.
 func (r *Registry) Reset() {
 	r.Global.Reset()
+	r.Health.Reset()
 	r.mu.RLock()
 	for _, s := range r.listeners {
 		s.Reset()

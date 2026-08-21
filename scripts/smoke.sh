@@ -58,6 +58,10 @@ state:
   responses:
     - {id: home, status_code: 200, body: {mode: inline, value: "SMOKE-OK"}}
     - {id: teapot, status_code: 418, body: {mode: inline, value: "teapot"}}
+    - {id: healthy, status_code: 200, body: {mode: inline, value: "healthy"}}
+    - {id: broken-empty, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: empty}}
+    - {id: broken-junk, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: junk}}
+    - {id: broken-hole, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: blackhole, hold_ms: 1500}}
   listeners:
     - {id: web,  proto: http, bind_addr: 127.0.0.1, port: $HTTP_PORT, enabled: true, default_response_ref: home}
     - {id: tcp1, proto: tcp,  bind_addr: 127.0.0.1, port: $TCP_PORT,  enabled: true, tcp_mode: echo}
@@ -65,6 +69,10 @@ state:
     - {id: grpc1, proto: grpc, bind_addr: 127.0.0.1, port: $GRPC_PORT, enabled: true}
   routes:
     - {id: tea, path: /tea, match_type: exact, response_ref: teapot, enabled: true}
+    - {id: hc, path: /hc, match_type: exact, response_ref: healthy, health: true, enabled: true}
+    - {id: bad-empty, path: /bad/empty, match_type: exact, response_ref: broken-empty, enabled: true}
+    - {id: bad-junk, path: /bad/junk, match_type: exact, response_ref: broken-junk, enabled: true}
+    - {id: bad-hole, path: /bad/hole, match_type: exact, response_ref: broken-hole, enabled: true}
   health: {ready: true}
 EOF
 
@@ -90,6 +98,32 @@ step "Data-plane"
   && ok "маршрут с нестандартным кодом (418)" || bad "маршрут /tea"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/readyz")" == "200" ]] \
   && ok "/readyz отвечает 200" || bad "/readyz"
+
+step "Плохие ответы"
+# Пустой ответ: curl обязан сообщить об отсутствии ответа, а не о коде.
+curl -s --max-time 3 "http://127.0.0.1:$HTTP_PORT/bad/empty" >/dev/null 2>&1
+[[ $? -ne 0 ]] && ok "пустой ответ не выглядит успешным" || bad "пустой ответ засчитан успешным"
+# Мусор вместо HTTP: клиент обязан не разобрать его как ответ.
+curl -s --max-time 3 "http://127.0.0.1:$HTTP_PORT/bad/junk" >/dev/null 2>&1
+[[ $? -ne 0 ]] && ok "мусор не разбирается как HTTP" || bad "мусор разобран как HTTP"
+# Чёрная дыра: соединение установлено, ответа нет — отказ по таймауту чтения,
+# а не по таймауту соединения.
+T0=$(date +%s%N)
+curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$HTTP_PORT/bad/hole" 2>/dev/null
+T1=$(date +%s%N)
+[[ $(( (T1-T0)/1000000 )) -ge 1200 ]] \
+  && ok "чёрная дыра держит соединение молча" || bad "чёрная дыра ответила слишком быстро"
+
+step "Частичный отказ: боевой путь и проверка здоровья"
+"${CURL[@]}" -X POST -d '{"error_rate":1,"error_status":503}' "$API/health/degrade" >/dev/null
+[[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$HTTP_PORT/tea")" == "503" ]] \
+  && ok "боевой путь деградировал" || bad "боевой путь не деградировал"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$HTTP_PORT/hc")" == "200" ]] \
+  && ok "проверка здоровья осталась зелёной" || bad "деградация задела проверку здоровья"
+HC=$("${CURL[@]}" "$API/stats" | python3 -c "import json,sys; print(json.load(sys.stdin)['health_checks']['requests'])")
+[[ "$HC" -ge 1 ]] \
+  && ok "запросы к проверке здоровья считаются отдельно" || bad "счётчик проверок здоровья пуст ($HC)"
+"${CURL[@]}" -X POST -d '{"error_rate":0}' "$API/health/degrade" >/dev/null
 
 step "Сырые протоколы"
 if command -v python3 >/dev/null; then

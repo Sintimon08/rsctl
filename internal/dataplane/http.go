@@ -40,6 +40,8 @@ type httpRunner struct {
 
 	stats  *metrics.Stats
 	global *metrics.Stats
+	// health — счётчики запросов к проверкам здоровья, отдельно от боевых.
+	health *metrics.Stats
 	holder *certstore.Holder
 
 	mu        sync.Mutex
@@ -58,6 +60,7 @@ func newHTTPRunner(l *model.Listener, deps Deps) (*httpRunner, error) {
 		addr:     l.Addr(),
 		stats:    deps.Metrics.Listener(l.ID),
 		global:   &deps.Metrics.Global,
+		health:   &deps.Metrics.Health,
 	}
 	if r.useTLS() {
 		r.holder = ensureCerts(deps.Certs, l.TLSRef)
@@ -306,6 +309,8 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 		resp = rt.Response
 		routeID = rt.ID
 		rtStats = rt.Stats
+		isHealth = rt.Health
+		h.applyResponse(rw, r, snap, resp, routeID, isHealth)
 	} else if path == pathHealthz || path == pathLivez || path == pathReadyz {
 		// 2. Встроенные health-эндпоинты.
 		isHealth = true
@@ -313,10 +318,7 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// 3. Ответ по умолчанию.
 		resp = snap.DefaultResponse(h.listener.ID)
-	}
-
-	if !isHealth {
-		h.applyResponse(rw, r, snap, resp)
+		h.applyResponse(rw, r, snap, resp, "", false)
 	}
 
 	// Учёт результатов.
@@ -330,21 +332,37 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 		bytesIn = 0
 	}
 
-	h.stats.Requests.Inc()
-	h.stats.BytesIn.Add(bytesIn)
-	h.stats.BytesOut.Add(rw.written)
-	h.stats.ObserveStatus(status)
-	h.stats.Latency.Observe(dur)
+	// Проверки здоровья считаются отдельно от боевого трафика. Их делает
+	// балансировщик, а не генератор, поэтому в общем счётчике они выглядели
+	// бы как расхождение при сверке, растущее вместе с длительностью
+	// прогона. Разбивка по маршруту при этом ведётся всегда: сколько раз
+	// балансировщик спросил о здоровье — самостоятельная величина, по
+	// которой видны и inter, и fall, и rise.
+	agg := h.stats
+	total := h.global
+	if isHealth {
+		agg, total = h.health, h.health
+	}
 
-	h.global.Requests.Inc()
-	h.global.BytesIn.Add(bytesIn)
-	h.global.BytesOut.Add(rw.written)
-	h.global.ObserveStatus(status)
-	h.global.Latency.Observe(dur)
+	if agg != total {
+		agg.Requests.Inc()
+		agg.BytesIn.Add(bytesIn)
+		agg.BytesOut.Add(rw.written)
+		agg.ObserveStatus(status)
+		agg.Latency.Observe(dur)
+	}
+
+	total.Requests.Inc()
+	total.BytesIn.Add(bytesIn)
+	total.BytesOut.Add(rw.written)
+	total.ObserveStatus(status)
+	total.Latency.Observe(dur)
 
 	if status >= 500 {
-		h.stats.Errors.Inc()
-		h.global.Errors.Inc()
+		if agg != total {
+			agg.Errors.Inc()
+		}
+		total.Errors.Inc()
 	}
 	if rtStats != nil {
 		rtStats.Requests.Inc()
@@ -443,16 +461,24 @@ func (h *httpRunner) serveBuiltinHealth(w *respWriter, path string, snap *router
 }
 
 // applyResponse отдаёт клиенту подготовленный ответ с учётом эмуляции деградации.
-func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.Snapshot, resp *router.CompiledResponse) {
+//
+// routeID и isHealth нужны деградации: она действует на боевые маршруты и не
+// действует на проверки здоровья. Именно так воспроизводится частичный отказ
+// — боевой путь отдаёт ошибки, health остаётся зелёным, — который
+// балансировщик обязан заметить сам, по `observe layer7`, а не по проверке.
+func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.Snapshot,
+	resp *router.CompiledResponse, routeID string, isHealth bool) {
+
 	health := snap.Health
+	degrades := health.DegradesRoute(routeID, isHealth)
 
 	// Эмуляция повышенной латентности бэкенда.
-	if health.ExtraLatencyMS > 0 {
+	if degrades && health.ExtraLatencyMS > 0 {
 		sleepFor(time.Duration(health.ExtraLatencyMS) * time.Millisecond)
 	}
 
 	// Эмуляция доли ошибочных ответов.
-	if health.ErrorRate > 0 && rand.Float64() < health.ErrorRate {
+	if degrades && health.ErrorRate > 0 && rand.Float64() < health.ErrorRate {
 		code := health.ErrorStatus
 		if code == 0 {
 			code = http.StatusServiceUnavailable
@@ -460,6 +486,13 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(code)
 		w.Write([]byte("injected failure\n"))
+		return
+	}
+
+	// Поломка ответа проверяется до заголовков: половина её режимов вообще
+	// не доходит до записи чего-либо осмысленного.
+	if f := responseFault(resp); f != nil && f.Fires(rand.IntN(100)) {
+		h.applyFault(w, r, resp, f)
 		return
 	}
 

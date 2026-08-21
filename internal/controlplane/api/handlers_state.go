@@ -533,6 +533,10 @@ type degradeRequest struct {
 	ExtraLatencyMS *int     `json:"extra_latency_ms,omitempty"`
 	ErrorRate      *float64 `json:"error_rate,omitempty"`
 	ErrorStatus    *int     `json:"error_status,omitempty"`
+	// Routes ограничивает деградацию перечисленными маршрутами.
+	// Пустой непустой список сбрасывает ограничение: передать нужно
+	// именно [], а отсутствие поля оставляет прежнее значение.
+	Routes *[]string `json:"routes,omitempty"`
 }
 
 func (s *Server) handleSetDegrade(w http.ResponseWriter, r *http.Request, p *principal) {
@@ -549,6 +553,9 @@ func (s *Server) handleSetDegrade(w http.ResponseWriter, r *http.Request, p *pri
 		}
 		if req.ErrorStatus != nil {
 			h.ErrorStatus = *req.ErrorStatus
+		}
+		if req.Routes != nil {
+			h.Routes = append([]string(nil), (*req.Routes)...)
 		}
 	})
 	s.record(r, p, "health.degrade", "", err, "")

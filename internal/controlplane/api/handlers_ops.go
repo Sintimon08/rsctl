@@ -70,15 +70,19 @@ func (s *Server) handleVaultReauth(w http.ResponseWriter, r *http.Request, p *pr
 
 // statsResponse — сводная статистика сервера.
 type statsResponse struct {
-	UptimeSeconds int64                            `json:"uptime_seconds"`
-	RPS           int64                            `json:"rps"`
-	ErrorsPerSec  int64                            `json:"errors_per_sec"`
-	Global        metrics.StatsSnapshot            `json:"global"`
-	Listeners     map[string]metrics.StatsSnapshot `json:"listeners"`
-	Routes        map[string]metrics.StatsSnapshot `json:"routes"`
-	Health        model.HealthState                `json:"health"`
-	VaultState    string                           `json:"vault_state"`
-	OpenPorts     []portInfo                       `json:"open_ports"`
+	UptimeSeconds int64                 `json:"uptime_seconds"`
+	RPS           int64                 `json:"rps"`
+	ErrorsPerSec  int64                 `json:"errors_per_sec"`
+	Global        metrics.StatsSnapshot `json:"global"`
+	// HealthChecks — счётчики запросов к проверкам здоровья, отдельно от
+	// боевых: их делает балансировщик, а не генератор, и в общем счётчике
+	// они выглядели бы как расхождение при сверке.
+	HealthChecks metrics.StatsSnapshot            `json:"health_checks"`
+	Listeners    map[string]metrics.StatsSnapshot `json:"listeners"`
+	Routes       map[string]metrics.StatsSnapshot `json:"routes"`
+	Health       model.HealthState                `json:"health"`
+	VaultState   string                           `json:"vault_state"`
+	OpenPorts    []portInfo                       `json:"open_ports"`
 }
 
 // portInfo — краткое описание открытого порта для дашборда.
@@ -100,6 +104,7 @@ func (s *Server) buildStats() statsResponse {
 		RPS:           reg.RPS(),
 		ErrorsPerSec:  reg.ErrorsPerSec(),
 		Global:        reg.Global.Snapshot(),
+		HealthChecks:  reg.Health.Snapshot(),
 		Listeners:     map[string]metrics.StatsSnapshot{},
 		Routes:        map[string]metrics.StatsSnapshot{},
 		Health:        s.eng.Health(),

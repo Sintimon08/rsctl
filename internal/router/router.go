@@ -31,6 +31,10 @@ type CompiledResponse struct {
 	DelayMS       int
 	DelayJitterMS int
 
+	// Fault непуст, если ответ ломается способом, который нельзя выразить
+	// кодом: пустой ответ, мусор, обрыв тела, молчание, сброс.
+	Fault *model.FaultSpec
+
 	// Stream непуст, если тело отдаётся потоком. Тогда Body пуст: содержимое
 	// вычисляется на лету и в памяти не задерживается.
 	Stream *model.StreamSpec
@@ -49,6 +53,9 @@ type CompiledRoute struct {
 	Regex     *regexp.Regexp
 	Response  *CompiledResponse
 	Stats     *metrics.Stats
+	// Health помечает маршрут проверкой здоровья: его запросы считаются
+	// отдельно и деградация на него не действует.
+	Health bool
 }
 
 // matches проверяет соответствие маршрута методу и пути.
@@ -263,6 +270,7 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			ContentType:   ct,
 			Headers:       append([]model.Header(nil), resp.Headers...),
 			Body:          body,
+			Fault:         resp.Fault,
 			Stream:        resp.Stream,
 			StreamSize:    int64(resp.Body.SizeBytes),
 			StreamSeed:    uint64(resp.Body.Seed),
@@ -312,6 +320,7 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			MatchType: rt.MatchType,
 			Priority:  rt.Priority,
 			Response:  cr,
+			Health:    rt.Health,
 		}
 		if rt.MatchType == model.MatchRegex {
 			re, err := regexp.Compile(rt.Path)

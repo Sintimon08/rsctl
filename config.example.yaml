@@ -272,6 +272,55 @@ state:
       content_type: text/plain; charset=utf-8
       body: {mode: inline, value: "service unavailable\n"}
 
+    # Ответ проверке здоровья. Заголовок и тело заданы явно, чтобы работали
+    # http-check expect string и http-check expect hdr.
+    - id: health-ok
+      status_code: 200
+      content_type: text/plain; charset=utf-8
+      headers:
+        - {name: X-Health, value: green}
+      body: {mode: inline, value: "healthy\n"}
+
+    # --- «плохие ответы» ---
+    #
+    # Каждый режим воспроизводит свой случай, который балансировщик обязан
+    # отличать от остальных: у haproxy им соответствуют разные значения
+    # retry-on и разные флаги завершения сессии.
+
+    # Пустой ответ: соединение закрывается, не отдав ни байта.
+    # Это retry-on empty-response и флаг SH.
+    - id: empty-response
+      status_code: 200
+      body: {mode: inline, value: ""}
+      fault:
+        mode: empty
+        # Доля нужна ретраям: чтобы повтор мог завершиться успехом, часть
+        # ответов обязана быть целой.
+        percent: 50
+
+    # Мусор вместо HTTP: балансировщик обязан отличить его от пустого ответа,
+    # для чего и заведён отдельный retry-on junk-response.
+    - id: junk-response
+      status_code: 200
+      body: {mode: inline, value: ""}
+      fault: {mode: junk}
+
+    # Заголовки и часть тела, затем обрыв соединения. Отличается от
+    # stall_after_bytes тем, что соединение рвётся, а не замолкает: у первого
+    # исход — ошибка чтения, у второго — зависание до клиентского таймаута.
+    - id: truncated-response
+      status_code: 200
+      content_type: application/octet-stream
+      body: {mode: generated, size_bytes: 1048576, seed: 42}
+      fault: {mode: truncate, after_bytes: 65536}
+
+    # Соединение принято, ответа нет. Так проверяется, что отказ пойдёт по
+    # timeout server, а не по timeout connect.
+    - id: blackhole
+      status_code: 200
+      body: {mode: inline, value: ""}
+      fault: {mode: blackhole, hold_ms: 60000}
+
   # --- TLS-конфигурации ---
   tls:
     - id: web-tls
@@ -403,4 +452,48 @@ state:
       path: /slow
       match_type: exact
       response_ref: slow
+      enabled: true
+
+    # Проверка здоровья своим маршрутом.
+    #
+    # Признак health даёт две вещи, недостижимые обычным маршрутом. Счётчики
+    # такого маршрута не смешиваются с боевыми: проверки здоровья делает
+    # балансировщик, а не генератор, и в общем счётчике они выглядели бы как
+    # расхождение при сверке, растущее вместе с длительностью прогона.
+    # И деградация на него не действует — именно так воспроизводится
+    # частичный отказ: боевой путь отдаёт ошибки, health остаётся зелёным,
+    # и балансировщик обязан заметить это сам, по observe layer7.
+    #
+    # Код, тело, заголовки и задержка берутся из обычного ответа, поэтому
+    # проверяются и http-check expect status, и string, и hdr.
+    - id: health
+      path: /health
+      match_type: exact
+      response_ref: health-ok
+      health: true
+      enabled: true
+
+    # «Плохие ответы»: то, чего нельзя выразить кодом.
+    - id: bad-empty
+      path: /bad/empty
+      match_type: exact
+      response_ref: empty-response
+      enabled: true
+
+    - id: bad-junk
+      path: /bad/junk
+      match_type: exact
+      response_ref: junk-response
+      enabled: true
+
+    - id: bad-truncate
+      path: /bad/truncate
+      match_type: exact
+      response_ref: truncated-response
+      enabled: true
+
+    - id: bad-blackhole
+      path: /bad/blackhole
+      match_type: exact
+      response_ref: blackhole
       enabled: true
