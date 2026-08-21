@@ -9,8 +9,10 @@ package router
 
 import (
 	"fmt"
+	"net/textproto"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"sync/atomic"
@@ -47,6 +49,49 @@ type CompiledResponse struct {
 	// StreamSize и StreamSeed описывают вычисляемое содержимое.
 	StreamSize int64
 	StreamSeed uint64
+
+	// FixedHeaders — заголовки ответа, готовые к прямой записи в карту.
+	//
+	// Собираются здесь, а не на горячем пути, потому что http.Header.Set на
+	// каждый заголовок приводит имя к каноническому виду и заводит срез под
+	// значение. Для ответа, который не меняется от запроса к запросу, это
+	// работа с заранее известным результатом: имена уже канонические, срезы
+	// уже созданы, и обработчику остаётся присваивание в карту.
+	//
+	// Пуст, если ответ собирается динамически: у эха, потока и поломок
+	// заголовки зависят от запроса, и подставить готовые нечем.
+	FixedHeaders map[string][]string
+}
+
+// canonicalHeaderKey приводит имя заголовка к каноническому виду один раз,
+// на этапе сборки снимка.
+func canonicalHeaderKey(name string) string {
+	return textproto.CanonicalMIMEHeaderKey(name)
+}
+
+// buildFixedHeaders собирает неизменную часть заголовков ответа.
+//
+// Content-Length попадает сюда же: для готового тела его длина известна
+// заранее, и переводить её в строку на каждый ответ незачем.
+func (c *CompiledResponse) buildFixedHeaders() {
+	// Динамические ответы заголовки задают сами.
+	if c.Echo != nil || c.WebSocket != nil || c.Fault != nil || c.SessionCookie != nil {
+		return
+	}
+	h := make(map[string][]string, len(c.Headers)+2)
+	if c.ContentType != "" {
+		h["Content-Type"] = []string{c.ContentType}
+	}
+	for _, kv := range c.Headers {
+		h[canonicalHeaderKey(kv.Name)] = []string{kv.Value}
+	}
+	switch {
+	case c.Stream != nil && c.StreamSize > 0:
+		h["Content-Length"] = []string{strconv.FormatInt(c.StreamSize, 10)}
+	case len(c.Body) > 0:
+		h["Content-Length"] = []string{strconv.Itoa(len(c.Body))}
+	}
+	c.FixedHeaders = h
 }
 
 // CompiledRoute — маршрут, готовый к сопоставлению.
@@ -286,6 +331,7 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			DelayMS:       resp.DelayMS,
 			DelayJitterMS: resp.DelayJitterMS,
 		}
+		compiled[resp.ID].buildFixedHeaders()
 	}
 
 	// 2. Готовим таблицы для каждого слушателя HTTP-семейства.

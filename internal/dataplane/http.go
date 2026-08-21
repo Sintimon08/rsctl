@@ -8,8 +8,10 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -47,6 +49,12 @@ type httpRunner struct {
 	// tlsCfg — готовая конфигурация TLS; nil для открытых слушателей.
 	tlsCfg *tls.Config
 
+	// backendHeaderKey и backendHeaderVal — заголовок с идентификатором
+	// мишени, приведённый к каноническому виду один раз при создании.
+	// Пусты, если идентификатор не задан.
+	backendHeaderKey string
+	backendHeaderVal []string
+
 	mu        sync.Mutex
 	servers   []*http.Server
 	rawListen []net.Listener
@@ -64,6 +72,10 @@ func newHTTPRunner(l *model.Listener, deps Deps) (*httpRunner, error) {
 		stats:    deps.Metrics.Listener(l.ID),
 		global:   &deps.Metrics.Global,
 		health:   &deps.Metrics.Health,
+	}
+	if deps.BackendHeader != "" && deps.ServerID != "" {
+		r.backendHeaderKey = textproto.CanonicalMIMEHeaderKey(deps.BackendHeader)
+		r.backendHeaderVal = []string{deps.ServerID}
 	}
 	if r.useTLS() {
 		r.holder = ensureCerts(deps.Certs, l.TLSRef)
@@ -281,6 +293,13 @@ func (h *httpRunner) Stop(ctx context.Context) error {
 	return firstErr
 }
 
+// respWriterPool переиспользует перехватчики ответа.
+//
+// Перехватчик живёт ровно один запрос, но попадает в интерфейс, поэтому
+// уезжает в кучу: при сотне тысяч запросов в секунду это сто тысяч мелких
+// объектов в секунду на сборщик мусора и ничего больше.
+var respWriterPool = sync.Pool{New: func() any { return new(respWriter) }}
+
 // respWriter перехватывает код ответа и объём переданных данных.
 type respWriter struct {
 	http.ResponseWriter
@@ -319,7 +338,14 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	snap := h.deps.Router.Load()
 
-	rw := &respWriter{ResponseWriter: w}
+	rw := respWriterPool.Get().(*respWriter)
+	rw.ResponseWriter, rw.status, rw.written = w, 0, 0
+	// Ссылка на нижележащий писатель снимается: иначе пул удерживал бы
+	// соединение и его буферы до следующего запроса.
+	defer func() {
+		rw.ResponseWriter = nil
+		respWriterPool.Put(rw)
+	}()
 	path := r.URL.Path
 
 	// Идентификатор бэкенда проставляется до любой ветки обработки, включая
@@ -327,9 +353,18 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 	// клиента узнать, какая именно мишень его обслужила, и он должен работать
 	// одинаково на всех ответах, иначе распределение считалось бы по части
 	// трафика.
-	if h.deps.BackendHeader != "" && h.deps.ServerID != "" {
-		rw.Header().Set(h.deps.BackendHeader, h.deps.ServerID)
+	hdr0 := rw.Header()
+	if h.backendHeaderKey != "" {
+		hdr0[h.backendHeaderKey] = h.backendHeaderVal
 	}
+
+	// Дата ставится своя, посекундно кэшированная.
+	//
+	// Иначе её на каждый ответ форматирует стандартная библиотека: разбор
+	// раскладки и перевод времени в текст стоили 2.6% всего процессорного
+	// времени мишени. Секундной точности требует и сам заголовок — в HTTP
+	// у него нет долей секунды.
+	hdr0["Date"] = cachedDate()
 
 	var (
 		routeID  string
@@ -387,31 +422,20 @@ func (h *httpRunner) serve(w http.ResponseWriter, r *http.Request) {
 		agg, total = h.health, h.health
 	}
 
+	// Ячейка расшитых счётчиков выбирается один раз на запрос: их тут два
+	// десятка, и выбор на каждый обходился дороже самого сложения.
+	shard := metrics.Shard()
+
 	if agg != total {
-		agg.Requests.Inc()
-		agg.BytesIn.Add(bytesIn)
-		agg.BytesOut.Add(rw.written)
-		agg.ObserveStatus(status)
-		agg.Latency.Observe(dur)
+		agg.ObserveHTTP(shard, status, bytesIn, rw.written, dur)
 	}
+	total.ObserveHTTP(shard, status, bytesIn, rw.written, dur)
 
-	total.Requests.Inc()
-	total.BytesIn.Add(bytesIn)
-	total.BytesOut.Add(rw.written)
-	total.ObserveStatus(status)
-	total.Latency.Observe(dur)
-
-	if status >= 500 {
-		if agg != total {
-			agg.Errors.Inc()
-		}
-		total.Errors.Inc()
-	}
 	if rtStats != nil {
-		rtStats.Requests.Inc()
-		rtStats.ObserveStatus(status)
-		rtStats.BytesOut.Add(rw.written)
-		rtStats.Latency.Observe(dur)
+		rtStats.Requests.IncShard(shard)
+		rtStats.ObserveStatusShard(shard, status)
+		rtStats.BytesOut.AddShard(shard, rw.written)
+		rtStats.Latency.ObserveShard(shard, dur)
 	}
 
 	if obs := h.deps.Observer; obs != nil {
@@ -572,19 +596,28 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 	}
 
 	hdr := w.Header()
-	if resp.ContentType != "" {
-		hdr.Set("Content-Type", resp.ContentType)
-	}
-	for _, kv := range resp.Headers {
-		hdr.Set(kv.Name, kv.Value)
-	}
-	// Явная длина позволяет клиенту переиспользовать соединение
-	// и избавляет от chunked-кодирования.
-	switch {
-	case resp.Stream != nil && resp.StreamSize > 0:
-		hdr.Set("Content-Length", strconv.FormatInt(resp.StreamSize, 10))
-	case len(resp.Body) > 0:
-		hdr.Set("Content-Length", strconv.Itoa(len(resp.Body)))
+	// Заголовки неизменного ответа собраны при компиляции снимка: имена уже
+	// канонические, значения уже в срезах, поэтому здесь остаётся
+	// присваивание вместо Set с приведением имени и созданием среза.
+	// Явная длина попадает оттуда же: она позволяет клиенту переиспользовать
+	// соединение и избавляет от chunked-кодирования.
+	if fx := resp.FixedHeaders; fx != nil {
+		for k, v := range fx {
+			hdr[k] = v
+		}
+	} else {
+		if resp.ContentType != "" {
+			hdr.Set("Content-Type", resp.ContentType)
+		}
+		for _, kv := range resp.Headers {
+			hdr.Set(kv.Name, kv.Value)
+		}
+		switch {
+		case resp.Stream != nil && resp.StreamSize > 0:
+			hdr.Set("Content-Length", strconv.FormatInt(resp.StreamSize, 10))
+		case len(resp.Body) > 0:
+			hdr.Set("Content-Length", strconv.Itoa(len(resp.Body)))
+		}
 	}
 
 	w.WriteHeader(resp.StatusCode)
@@ -693,4 +726,29 @@ func protoLabel(r *http.Request) string {
 		return r.Proto + "+tls"
 	}
 	return r.Proto
+}
+
+// dateCache хранит заголовок Date, пересобираемый не чаще раза в секунду.
+//
+// Значение отдаётся готовым срезом, который кладут прямо в карту заголовков:
+// так стандартная библиотека не форматирует дату сама, а копия среза никому
+// не нужна — его содержимое не меняется, пока не сменится секунда, а тогда
+// создаётся новый срез, и уже отданные остаются целыми.
+var dateCache atomic.Pointer[dateEntry]
+
+type dateEntry struct {
+	sec   int64
+	value []string
+}
+
+// cachedDate возвращает текущее значение заголовка Date.
+func cachedDate() []string {
+	now := time.Now()
+	sec := now.Unix()
+	if e := dateCache.Load(); e != nil && e.sec == sec {
+		return e.value
+	}
+	e := &dateEntry{sec: sec, value: []string{now.UTC().Format(http.TimeFormat)}}
+	dateCache.Store(e)
+	return e.value
 }

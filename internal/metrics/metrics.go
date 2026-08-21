@@ -38,11 +38,31 @@ type Counter struct {
 
 // Add прибавляет n (может быть отрицательным — используется для gauge).
 func (c *Counter) Add(n int64) {
-	c.shards[rand.Uint32()&(shardCount-1)].v.Add(n)
+	c.AddShard(Shard(), n)
 }
+
+// AddShard прибавляет n в заданную ячейку.
+//
+// Ячейка выбирается вызывающим и переиспользуется на все счётчики одного
+// запроса. Так выбор делается один раз вместо двух десятков: на горячем пути
+// мишени одно обращение обновляет счётчики слушателя, глобальные, маршрутные
+// и три ячейки гистограммы, и Shard на каждое из них стоил заметно больше
+// самого сложения.
+func (c *Counter) AddShard(shard uint32, n int64) {
+	c.shards[shard&(shardCount-1)].v.Add(n)
+}
+
+// Shard выбирает ячейку для записи.
+//
+// Псевдослучайный выбор размазывает конкуренцию между ядрами: попадание
+// разных ядер в одну строку кэша тем реже, чем больше ячеек.
+func Shard() uint32 { return rand.Uint32() }
 
 // Inc прибавляет единицу.
 func (c *Counter) Inc() { c.Add(1) }
+
+// IncShard прибавляет единицу в заданную ячейку.
+func (c *Counter) IncShard(shard uint32) { c.AddShard(shard, 1) }
 
 // Dec вычитает единицу.
 func (c *Counter) Dec() { c.Add(-1) }
@@ -87,12 +107,15 @@ type Histogram struct {
 }
 
 // Observe регистрирует одно измерение длительности.
-func (h *Histogram) Observe(d time.Duration) {
+func (h *Histogram) Observe(d time.Duration) { h.ObserveShard(Shard(), d) }
+
+// ObserveShard регистрирует измерение, записывая суммы в заданную ячейку.
+func (h *Histogram) ObserveShard(shard uint32, d time.Duration) {
 	us := d.Microseconds()
 	idx := bucketIndex(us)
 	h.buckets[idx].v.Add(1)
-	h.sumUS.Add(us)
-	h.count.Inc()
+	h.sumUS.AddShard(shard, us)
+	h.count.IncShard(shard)
 }
 
 // bucketIndex находит бакет двоичным поиском по границам.
@@ -192,18 +215,36 @@ type Stats struct {
 }
 
 // ObserveStatus увеличивает счётчик соответствующего класса кода ответа.
-func (s *Stats) ObserveStatus(code int) {
+func (s *Stats) ObserveStatus(code int) { s.ObserveStatusShard(Shard(), code) }
+
+// ObserveStatusShard делает то же в заданную ячейку.
+func (s *Stats) ObserveStatusShard(shard uint32, code int) {
 	switch {
 	case code < 200:
-		s.Status1xx.Inc()
+		s.Status1xx.IncShard(shard)
 	case code < 300:
-		s.Status2xx.Inc()
+		s.Status2xx.IncShard(shard)
 	case code < 400:
-		s.Status3xx.Inc()
+		s.Status3xx.IncShard(shard)
 	case code < 500:
-		s.Status4xx.Inc()
+		s.Status4xx.IncShard(shard)
 	default:
-		s.Status5xx.Inc()
+		s.Status5xx.IncShard(shard)
+	}
+}
+
+// ObserveHTTP учитывает один обслуженный запрос целиком.
+//
+// Собран в один вызов намеренно: все счётчики одного запроса пишутся в общую
+// ячейку, выбранную единожды.
+func (s *Stats) ObserveHTTP(shard uint32, status int, bytesIn, bytesOut int64, d time.Duration) {
+	s.Requests.IncShard(shard)
+	s.BytesIn.AddShard(shard, bytesIn)
+	s.BytesOut.AddShard(shard, bytesOut)
+	s.ObserveStatusShard(shard, status)
+	s.Latency.ObserveShard(shard, d)
+	if status >= 500 {
+		s.Errors.IncShard(shard)
 	}
 }
 
