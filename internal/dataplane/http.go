@@ -557,6 +557,13 @@ func (h *httpRunner) applyResponse(w *respWriter, r *http.Request, snap *router.
 		applySessionCookie(w, r, c, h.deps.ServerID)
 	}
 
+	// Апгрейд до WebSocket заменяет ответ целиком и не возвращается из
+	// обработчика до конца соединения.
+	if resp.WebSocket != nil {
+		h.serveWebSocket(w, r, resp.WebSocket)
+		return
+	}
+
 	// Эхо запроса заменяет тело целиком: смысл в том, чтобы вернуть
 	// клиенту то, что дошло, а не то, что задумано ответом.
 	if resp.Echo != nil {

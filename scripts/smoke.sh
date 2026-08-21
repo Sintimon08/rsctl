@@ -17,6 +17,10 @@ HTTP_PORT=${HTTP_PORT:-18080}
 TCP_PORT=${TCP_PORT:-18090}
 UDP_PORT=${UDP_PORT:-18091}
 GRPC_PORT=${GRPC_PORT:-18095}
+SMTP_PORT=${SMTP_PORT:-18096}
+REDIS_PORT=${REDIS_PORT:-18097}
+AGENT_PORT=${AGENT_PORT:-18098}
+DNS_PORT=${DNS_PORT:-18099}
 API="https://127.0.0.1:$CTRL_PORT/api/v1"
 
 PASS=0; FAIL=0
@@ -34,7 +38,7 @@ trap cleanup EXIT
 [[ -x "$BIN" ]] || { echo "не найден $BIN — соберите: make build"; exit 1; }
 
 # Проверяем, что нужные порты свободны.
-for p in $CTRL_PORT $HTTP_PORT $TCP_PORT $UDP_PORT $GRPC_PORT; do
+for p in $CTRL_PORT $HTTP_PORT $TCP_PORT $UDP_PORT $GRPC_PORT $SMTP_PORT $REDIS_PORT $AGENT_PORT $DNS_PORT; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
     exec 3<&-; echo "порт $p занят — задайте другой через переменные окружения"; exit 1
   fi
@@ -61,6 +65,7 @@ state:
     - {id: healthy, status_code: 200, body: {mode: inline, value: "healthy"}}
     - {id: echoed, status_code: 200, body: {mode: inline, value: ""}, echo: {level: full}}
     - {id: cookied, status_code: 200, body: {mode: inline, value: "ok"}, session_cookie: {name: SERVERID, http_only: true, only_if_absent: true}}
+    - {id: tunnel, status_code: 200, body: {mode: inline, value: ""}, websocket: {interval_ms: 300}}
     - {id: broken-empty, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: empty}}
     - {id: broken-junk, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: junk}}
     - {id: broken-hole, status_code: 200, body: {mode: inline, value: ""}, fault: {mode: blackhole, hold_ms: 1500}}
@@ -69,11 +74,16 @@ state:
     - {id: tcp1, proto: tcp,  bind_addr: 127.0.0.1, port: $TCP_PORT,  enabled: true, tcp_mode: echo}
     - {id: udp1, proto: udp,  bind_addr: 127.0.0.1, port: $UDP_PORT,  enabled: true, udp_mode: echo}
     - {id: grpc1, proto: grpc, bind_addr: 127.0.0.1, port: $GRPC_PORT, enabled: true}
+    - {id: smtp1, proto: tcp, bind_addr: 127.0.0.1, port: $SMTP_PORT, enabled: true, tcp_mode: smtp}
+    - {id: redis1, proto: tcp, bind_addr: 127.0.0.1, port: $REDIS_PORT, enabled: true, tcp_mode: redis}
+    - {id: agent1, proto: tcp, bind_addr: 127.0.0.1, port: $AGENT_PORT, enabled: true, tcp_mode: agent}
+    - {id: dns1, proto: udp, bind_addr: 127.0.0.1, port: $DNS_PORT, enabled: true, udp_mode: dns}
   routes:
     - {id: tea, path: /tea, match_type: exact, response_ref: teapot, enabled: true}
     - {id: hc, path: /hc, match_type: exact, response_ref: healthy, health: true, enabled: true}
     - {id: echo, path: /echo, match_type: exact, response_ref: echoed, enabled: true}
     - {id: cookie, path: /cookie, match_type: exact, response_ref: cookied, enabled: true}
+    - {id: ws, path: /ws, match_type: exact, response_ref: tunnel, enabled: true}
     - {id: bad-empty, path: /bad/empty, match_type: exact, response_ref: broken-empty, enabled: true}
     - {id: bad-junk, path: /bad/junk, match_type: exact, response_ref: broken-junk, enabled: true}
     - {id: bad-hole, path: /bad/hole, match_type: exact, response_ref: broken-hole, enabled: true}
@@ -125,6 +135,69 @@ echo "$C" | grep -qi "HttpOnly" \
 C2=$(curl -s -D - -o /dev/null --max-time 3 -H 'Cookie: SERVERID=already' \
   "http://127.0.0.1:$HTTP_PORT/cookie" | grep -ci '^set-cookie:')
 [[ "$C2" == "0" ]] && ok "кука не выдаётся повторно" || bad "кука выдана повторно"
+
+step "Протокольные проверки здоровья"
+if command -v python3 >/dev/null; then
+  # smtpchk: код 220 при подключении и 250 в ответ на HELO.
+  R=$(python3 -c "
+import socket
+s=socket.create_connection(('127.0.0.1',$SMTP_PORT),timeout=3)
+greet=s.recv(128).decode()
+s.sendall(b'HELO t\r\n'); helo=s.recv(128).decode()
+s.close(); print(greet[:3], helo[:3])" 2>/dev/null)
+  [[ "$R" == "220 250" ]] && ok "SMTP: приветствие и ответ на HELO" || bad "SMTP (получено: '$R')"
+
+  # redis-check ждёт именно +PONG: любой другой ответ означает отказ.
+  R=$(python3 -c "
+import socket
+s=socket.create_connection(('127.0.0.1',$REDIS_PORT),timeout=3)
+s.sendall(b'PING\r\n'); print(s.recv(64).decode().strip()); s.close()" 2>/dev/null)
+  [[ "$R" == "+PONG" ]] && ok "Redis: +PONG" || bad "Redis (получено: '$R')"
+
+  # agent-check читает одну строку и меняет по ней вес без перезагрузки.
+  "${CURL[@]}" -X POST -d '{"agent":"50%"}' "$API/health/degrade" >/dev/null
+  R=$(python3 -c "
+import socket
+s=socket.create_connection(('127.0.0.1',$AGENT_PORT),timeout=3)
+print(s.recv(64).decode().strip()); s.close()" 2>/dev/null)
+  [[ "$R" == "50%" ]] && ok "агент отдаёт заданное значение" || bad "агент (получено: '$R')"
+  # Значение меняется на лету — в этом весь его смысл.
+  "${CURL[@]}" -X POST -d '{"agent":"drain"}' "$API/health/degrade" >/dev/null
+  R=$(python3 -c "
+import socket
+s=socket.create_connection(('127.0.0.1',$AGENT_PORT),timeout=3)
+print(s.recv(64).decode().strip()); s.close()" 2>/dev/null)
+  [[ "$R" == "drain" ]] && ok "значение агента меняется без перезапуска" || bad "агент не переключился (получено: '$R')"
+
+  # DNS: секция вопроса копируется из запроса, иначе резолвер отбросит ответ.
+  R=$(python3 -c "
+import socket
+q=bytes([0xAB,0xCD,1,0,0,1,0,0,0,0,0,0])+bytes([2])+b'rs'+bytes([4])+b'test'+bytes([0,0,1,0,1])
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(q,('127.0.0.1',$DNS_PORT)); a=s.recv(512)
+print(a[0]==0xAB and a[1]==0xCD, (a[2]&0x80)!=0, a[7]==1)" 2>/dev/null)
+  [[ "$R" == "True True True" ]] && ok "DNS: ответ соответствует вопросу" || bad "DNS (получено: '$R')"
+else
+  echo "  python3 отсутствует — протокольные проверки пропущены"
+fi
+
+step "WebSocket"
+if command -v python3 >/dev/null; then
+  R=$(python3 -c "
+import socket,base64,os,hashlib
+key=base64.b64encode(os.urandom(16)).decode()
+s=socket.create_connection(('127.0.0.1',$HTTP_PORT),timeout=3)
+s.sendall(('GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+           'Sec-WebSocket-Key: '+key+'\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+head=b''
+while b'\r\n\r\n' not in head: head+=s.recv(1)
+want=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+ok101=b'101' in head.split(b'\r\n')[0]
+okacc=want.encode() in head
+frame=s.recv(64); s.close()
+print(ok101, okacc, len(frame)>2)" 2>/dev/null)
+  [[ "$R" == "True True True" ]] && ok "апгрейд и периодический кадр" || bad "WebSocket (получено: '$R')"
+fi
 
 step "Плохие ответы"
 # Пустой ответ: curl обязан сообщить об отсутствии ответа, а не о коде.

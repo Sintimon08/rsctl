@@ -537,6 +537,9 @@ type degradeRequest struct {
 	// Пустой непустой список сбрасывает ограничение: передать нужно
 	// именно [], а отсутствие поля оставляет прежнее значение.
 	Routes *[]string `json:"routes,omitempty"`
+	// Agent — строка, которую отдаёт порт агента: ready, drain, maint,
+	// 50%, maxconn:30. Меняется на лету — в этом весь смысл агента.
+	Agent *string `json:"agent,omitempty"`
 }
 
 func (s *Server) handleSetDegrade(w http.ResponseWriter, r *http.Request, p *principal) {
@@ -556,6 +559,9 @@ func (s *Server) handleSetDegrade(w http.ResponseWriter, r *http.Request, p *pri
 		}
 		if req.Routes != nil {
 			h.Routes = append([]string(nil), (*req.Routes)...)
+		}
+		if req.Agent != nil {
+			h.Agent = *req.Agent
 		}
 	})
 	s.record(r, p, "health.degrade", "", err, "")

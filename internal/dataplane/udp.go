@@ -44,6 +44,14 @@ func (u *udpRunner) ID() string         { return u.listener.ID }
 func (u *udpRunner) Proto() model.Proto { return model.ProtoUDP }
 func (u *udpRunner) Addr() string       { return u.listener.Addr() }
 
+// localIPOf возвращает адрес, который мишень называет своим в ответе DNS.
+func localIPOf(pc net.PacketConn) net.IP {
+	if a, ok := pc.LocalAddr().(*net.UDPAddr); ok && a.IP != nil && !a.IP.IsUnspecified() {
+		return a.IP
+	}
+	return net.IPv4(127, 0, 0, 1)
+}
+
 func (u *udpRunner) mode() model.UDPMode {
 	if u.listener.UDPMode == "" {
 		return model.UDPEcho
@@ -139,6 +147,22 @@ func (u *udpRunner) readLoop(ctx context.Context, pc net.PacketConn) {
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
 			w, wErr := pc.WriteTo(payload, addr)
+			out = int64(w)
+			if wErr != nil {
+				u.stats.Errors.Inc()
+				u.global.Errors.Inc()
+			}
+		case model.UDPDNS:
+			// Секция вопроса копируется из запроса: резолвер отбрасывает
+			// ответ, не совпавший с его вопросом, и без копирования
+			// проверка выглядела бы как отсутствие ответа.
+			reply, err := serveDNS(buf[:n], localIPOf(pc))
+			if err != nil {
+				u.stats.Errors.Inc()
+				u.global.Errors.Inc()
+				break
+			}
+			w, wErr := pc.WriteTo(reply, addr)
 			out = int64(w)
 			if wErr != nil {
 				u.stats.Errors.Inc()

@@ -36,6 +36,8 @@ type CompiledResponse struct {
 	Fault *model.FaultSpec
 	// Echo непуст, если вместо тела возвращается описание запроса.
 	Echo *model.EchoSpec
+	// WebSocket непуст, если ответ — апгрейд до WebSocket.
+	WebSocket *model.WebSocketSpec
 	// SessionCookie непуст, если мишень выдаёт собственную сессионную куку.
 	SessionCookie *model.SessionCookieSpec
 
@@ -276,6 +278,7 @@ func Build(in BuildInput) (*Snapshot, []string, error) {
 			Body:          body,
 			Fault:         resp.Fault,
 			Echo:          resp.Echo,
+			WebSocket:     resp.WebSocket,
 			SessionCookie: resp.SessionCookie,
 			Stream:        resp.Stream,
 			StreamSize:    int64(resp.Body.SizeBytes),

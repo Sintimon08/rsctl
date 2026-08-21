@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -171,6 +172,24 @@ func (t *tcpRunner) handle(ctx context.Context, c net.Conn) {
 		idle = 60 * time.Second
 	}
 
+	// Протокольные проверки здоровья обслуживаются отдельно: у каждой свой
+	// порядок обмена, и свести их к циклу «прочитал — ответил тем же» нельзя.
+	// SMTP и MySQL, например, здороваются первыми, а Redis и LDAP отвечают
+	// только на запрос.
+	if protoModes()[mode] {
+		in, out, err := t.serveProtocol(c, mode, idle)
+		t.stats.BytesIn.Add(in)
+		t.global.BytesIn.Add(in)
+		t.stats.BytesOut.Add(out)
+		t.global.BytesOut.Add(out)
+		if err != nil && !errors.Is(err, io.EOF) && !isTimeout(err) {
+			t.stats.Errors.Inc()
+			t.global.Errors.Inc()
+		}
+		t.record(c, start, in, out, string(mode))
+		return
+	}
+
 	var in, out int64
 	buf := make([]byte, 32*1024)
 
@@ -221,6 +240,27 @@ func (t *tcpRunner) handle(ctx context.Context, c net.Conn) {
 	}
 
 	t.record(c, start, in, out, string(mode))
+}
+
+// serveProtocol обслуживает одну протокольную проверку здоровья.
+func (t *tcpRunner) serveProtocol(c net.Conn, mode model.TCPMode, idle time.Duration) (int64, int64, error) {
+	switch mode {
+	case model.TCPSMTP:
+		return serveSMTP(c, t.deps.ServerID, idle)
+	case model.TCPRedis:
+		return serveRedis(c, idle)
+	case model.TCPMySQL:
+		return serveMySQL(c, t.deps.ServerID, idle)
+	case model.TCPPgSQL:
+		return servePostgres(c, idle)
+	case model.TCPLDAP:
+		return serveLDAP(c, idle)
+	case model.TCPAgent:
+		// Значение читается в момент подключения, а не при старте: агент
+		// затем и нужен, чтобы менять состояние бэкенда на лету.
+		return serveAgent(c, t.deps.Router.Load().Health.Agent)
+	}
+	return 0, 0, fmt.Errorf("неизвестный протокольный режим %q", mode)
 }
 
 // record фиксирует обслуженное соединение в счётчиках и наблюдателе.

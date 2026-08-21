@@ -308,6 +308,18 @@ state:
         # разница между insert и rewrite.
         only_if_absent: true
 
+    # WebSocket с периодическими кадрами.
+    #
+    # interval_ms: 0 означает тишину, и это отдельный случай, а не
+    # вырожденный: timeout tunnel в чистом виде проверяется именно ей,
+    # а периодические кадры показывают, что тайм-аут сбрасывается
+    # активностью.
+    - id: tunnel
+      status_code: 200
+      body: {mode: inline, value: ""}
+      websocket:
+        interval_ms: 5000
+
     # Ответ проверке здоровья. Заголовок и тело заданы явно, чтобы работали
     # http-check expect string и http-check expect hdr.
     - id: health-ok
@@ -396,6 +408,22 @@ state:
     #   source: self_signed
     #   common_name: other.local
     #   sni: [other.local, "*.other.local"]
+
+  # --- Слушатели протокольных проверок здоровья ---
+  #
+  # Балансировщики умеют проверять бэкенд не только запросом HTTP. Проверить
+  # такую настройку можно только тем, что мишень отвечает на её собственном
+  # протоколе: иначе бэкенд просто никогда не входит в ротацию, и отличить
+  # «проверка настроена неверно» от «мишень не умеет» невозможно.
+  #
+  #   smtp  — приветствие 220 и подтверждение команд (smtpchk)
+  #   redis — +PONG на любую команду (redis-check)
+  #   mysql — начальный пакет рукопожатия (mysql-check)
+  #   pgsql — подтверждение подключения без пароля (pgsql-check)
+  #   ldap  — подтверждение анонимного bind (ldap-check)
+  #   agent — строка агента (agent-check); значение берётся из health.agent
+  #           и меняется на лету — в этом весь смысл агента
+  #   dns   — ответ записью A на UDP (udp_mode)
 
   # --- Слушатели ---
   listeners:
@@ -567,4 +595,13 @@ state:
       path: /echo
       match_type: exact
       response_ref: echo
+      enabled: true
+
+    # Апгрейженное соединение: на нём и только на нём наблюдается
+    # timeout tunnel — тайм-аут, управляющий после апгрейда обеими
+    # сторонами сразу. До апгрейда его попросту нет.
+    - id: ws
+      path: /ws
+      match_type: exact
+      response_ref: tunnel
       enabled: true

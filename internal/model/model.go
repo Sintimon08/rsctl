@@ -194,6 +194,31 @@ const (
 	TCPDrain TCPMode = "drain"
 	// TCPReject немедленно закрывает соединение после accept.
 	TCPReject TCPMode = "reject"
+
+	// Протокольные проверки здоровья.
+	//
+	// Балансировщики умеют проверять бэкенд не только запросом HTTP.
+	// Проверить такую настройку можно только тем, что мишень отвечает на
+	// её собственном протоколе: иначе бэкенд просто никогда не входит в
+	// ротацию, и отличить «проверка настроена неверно» от «мишень не умеет»
+	// невозможно.
+
+	// TCPSMTP отвечает приветствием 220 и подтверждает команды — smtpchk.
+	TCPSMTP TCPMode = "smtp"
+	// TCPRedis отвечает +PONG на любую команду — redis-check.
+	TCPRedis TCPMode = "redis"
+	// TCPMySQL отправляет начальный пакет рукопожатия — mysql-check.
+	TCPMySQL TCPMode = "mysql"
+	// TCPPgSQL подтверждает подключение без пароля — pgsql-check.
+	TCPPgSQL TCPMode = "pgsql"
+	// TCPLDAP подтверждает анонимный bind — ldap-check.
+	TCPLDAP TCPMode = "ldap"
+	// TCPAgent отдаёт строку агента и закрывает соединение — agent-check.
+	//
+	// Значение берётся из управляемого состояния и меняется прямо во время
+	// прогона: в этом весь смысл агента — менять вес и состояние бэкенда
+	// без перезагрузки конфигурации балансировщика.
+	TCPAgent TCPMode = "agent"
 )
 
 // UDPMode — поведение UDP-слушателя.
@@ -203,6 +228,11 @@ const (
 	UDPEcho      UDPMode = "echo"
 	UDPFixed     UDPMode = "fixed"
 	UDPBlackhole UDPMode = "blackhole"
+	// UDPDNS отвечает на запрос записью A, копируя секцию вопроса.
+	//
+	// Копирование обязательно: резолвер отбрасывает ответ, не совпавший с
+	// его вопросом, и без этого проверка выглядела бы как отсутствие ответа.
+	UDPDNS UDPMode = "dns"
 )
 
 // ProxyMode — режим приёма PROXY protocol на слушателе.
@@ -328,13 +358,14 @@ func (l *Listener) Validate() error {
 	switch l.Proto {
 	case ProtoTCP:
 		switch l.TCPMode {
-		case "", TCPEcho, TCPFixed, TCPDrain, TCPReject:
+		case "", TCPEcho, TCPFixed, TCPDrain, TCPReject,
+			TCPSMTP, TCPRedis, TCPMySQL, TCPPgSQL, TCPLDAP, TCPAgent:
 		default:
 			return fmt.Errorf("listener %s: неизвестный tcp_mode %q", l.ID, l.TCPMode)
 		}
 	case ProtoUDP:
 		switch l.UDPMode {
-		case "", UDPEcho, UDPFixed, UDPBlackhole:
+		case "", UDPEcho, UDPFixed, UDPBlackhole, UDPDNS:
 		default:
 			return fmt.Errorf("listener %s: неизвестный udp_mode %q", l.ID, l.UDPMode)
 		}
@@ -378,6 +409,13 @@ type Response struct {
 	DelayMS       int `json:"delay_ms,omitempty" yaml:"delay_ms,omitempty"`
 	DelayJitterMS int `json:"delay_jitter_ms,omitempty" yaml:"delay_jitter_ms,omitempty"`
 
+	// WebSocket превращает ответ в апгрейд до WebSocket с удержанием.
+	//
+	// Апгрейженное соединение — единственное, на котором наблюдается
+	// `timeout tunnel` у haproxy: это тайм-аут, управляющий обеими сторонами
+	// сразу, и до апгрейда его попросту нет.
+	WebSocket *WebSocketSpec `json:"websocket,omitempty" yaml:"websocket,omitempty"`
+
 	// Echo возвращает клиенту описание его собственного запроса.
 	//
 	// Единственный способ увидеть, что дошло до бэкенда: заголовки после
@@ -408,6 +446,26 @@ type Response struct {
 	Stream *StreamSpec `json:"stream,omitempty" yaml:"stream,omitempty"`
 
 	CreatedAt time.Time `json:"created_at" yaml:"created_at"`
+}
+
+// WebSocketSpec описывает поведение апгрейженного соединения.
+type WebSocketSpec struct {
+	// IntervalMS — как часто отправлять кадр; ноль означает молчание.
+	//
+	// Молчание — не вырожденный случай, а отдельный: `timeout tunnel`
+	// в чистом виде проверяется именно тишиной, а периодические кадры
+	// показывают, что тайм-аут сбрасывается активностью.
+	IntervalMS int `json:"interval_ms,omitempty" yaml:"interval_ms,omitempty"`
+	// Message — содержимое кадра; пусто означает идентификатор сервера.
+	Message string `json:"message,omitempty" yaml:"message,omitempty"`
+}
+
+// Validate проверяет описание WebSocket.
+func (w *WebSocketSpec) Validate(id string) error {
+	if w.IntervalMS < 0 {
+		return fmt.Errorf("response %s: interval_ms не может быть отрицательным", id)
+	}
+	return nil
 }
 
 // EchoSpec описывает, насколько подробно мишень описывает запрос.
@@ -577,6 +635,15 @@ func (r *Response) Validate() error {
 	if r.Echo != nil {
 		if err := r.Echo.Validate(r.ID); err != nil {
 			return err
+		}
+	}
+	if r.WebSocket != nil {
+		if err := r.WebSocket.Validate(r.ID); err != nil {
+			return err
+		}
+		if r.Echo != nil || r.Fault != nil || r.Stream != nil {
+			return fmt.Errorf("response %s: websocket несовместим с echo, fault и stream — "+
+				"после апгрейда обычного ответа уже нет", r.ID)
 		}
 	}
 	if r.SessionCookie != nil {
@@ -768,6 +835,13 @@ type HealthState struct {
 	ErrorRate float64 `json:"error_rate" yaml:"error_rate"`
 	// ErrorStatus — код, возвращаемый при срабатывании ErrorRate.
 	ErrorStatus int `json:"error_status" yaml:"error_status"`
+	// Agent — строка, которую отдаёт порт агента: ready, drain, maint,
+	// 50%, maxconn:30 и подобные.
+	//
+	// Живёт здесь, а не в описании слушателя, потому что смысл агента —
+	// меняться во время прогона: балансировщик обязан подхватить новое
+	// значение без перезагрузки конфигурации.
+	Agent string `json:"agent,omitempty" yaml:"agent,omitempty"`
 	// Routes ограничивает деградацию перечисленными маршрутами.
 	//
 	// Пустой список означает «все боевые маршруты»; маршруты с признаком
